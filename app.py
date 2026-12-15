@@ -49,10 +49,12 @@ async def cmd_help(message: Message):
     await message.answer(HELP_TEXT, parse_mode="Markdown")
 
 @dp.message(Command("post"))
-@dp.message(Command("post"))
 async def cmd_post(message: Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID:
-        await message.answer("Janob, bu buyruq faqat tizim egasi uchun ruxsat etilgan.")
+        await message.answer(
+            f"Ruxsat yo‘q.\nSizning ID: `{message.from_user.id}`\nVercel ADMIN_ID: `{ADMIN_ID}`",
+            parse_mode="Markdown"
+        )
         return
 
 
