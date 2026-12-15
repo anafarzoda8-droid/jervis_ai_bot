@@ -39,7 +39,7 @@ HELP_TEXT = (
 
 def generate_ai(contents, system_instruction=None):
     config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+ for model_name in ["gemini-3.5-flash-lite", "gemini-2.5-flash"]:
         try:
             response = ai_client.models.generate_content(
                 model=model_name,
