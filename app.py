@@ -3,17 +3,14 @@ import tempfile
 from fastapi import FastAPI, Request
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject
-from aiogram.types import Message, Update 
 from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
-CHANNEL_ID = os.environ.get("CHANNEL_ID")
-
 from google import genai
 from google.genai import types
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+CHANNEL_ID = os.environ.get("CHANNEL_ID")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -29,6 +26,7 @@ SYSTEM_PROMPT = (
 
 HELP_TEXT = (
     "🤖 *J.A.R.V.I.S. Tizimi Buyruqlari, janob:*\n\n"
+    "• `/post [mavzu]` — Kanal uchun AI post tayyorlash va joylash\n"
     "• `/tarjima [matn]` — O'zbek ↔ Ingliz/Rus tillariga tarjima\n"
     "• `/qisqartir [matn]` — Uzun matnning asosiy mag'zini chiqarish\n"
     "• `/kod [vazifa]` — Dasturlash bo'yicha kod yozish va xato tuzatish\n"
@@ -49,6 +47,75 @@ async def cmd_start(message: Message):
 @dp.message(Command("yordam"))
 async def cmd_help(message: Message):
     await message.answer(HELP_TEXT, parse_mode="Markdown")
+
+@dp.message(Command("post"))
+async def cmd_post(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("Janob, bu buyruq faqat tizim egasi uchun ruxsat etilgan.")
+        return
+
+    if not command.args:
+        await message.answer(
+            "Janob, post mavzusini yozing.\n"
+            "Misol: `/post Startaplarda MVP nima uchun muhim?`",
+            parse_mode="Markdown"
+        )
+        return
+
+    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, janob...")
+
+    prompt = (
+        f"Telegram kanali uchun quyidagi mavzuda qiziqarli, o‘qishga qulay va "
+        f"professional post yozib ber:\nMavzu: {command.args}\n\n"
+        f"Talablar:\n"
+        f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
+        f"- Qisqa va lo‘nda abzaslar, kerakli joyda emoji ishlatilsin\n"
+        f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
+        f"- Ortiqcha kirish so‘zlarisiz ('Mana post:' demasdan) faqat tayyor post matnining o‘zini yoz."
+    )
+
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt
+        )
+        post_text = response.text.strip()
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
+                InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")
+            ]
+        ])
+
+        await wait_msg.edit_text(post_text, reply_markup=keyboard)
+    except Exception as e:
+        await wait_msg.edit_text(f"Xatolik yuz berdi: {e}")
+
+@dp.callback_query(F.data == "publish_post")
+async def on_publish_post(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+
+    try:
+        await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
+        await callback.message.edit_text(
+            f"{callback.message.text}\n\n✅ *Kanalga muvaffaqiyatli joylandi!*",
+            parse_mode="Markdown"
+        )
+        await callback.answer("Kanalga joylandi!")
+    except Exception as e:
+        await callback.answer(f"Xatolik: {e}", show_alert=True)
+
+@dp.callback_query(F.data == "cancel_post")
+async def on_cancel_post(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+
+    await callback.message.edit_text("❌ Post joylash bekor qilindi.")
+    await callback.answer("Bekor qilindi")
 
 @dp.message(Command("tarjima"))
 async def cmd_translate(message: Message, command: CommandObject):
@@ -189,79 +256,10 @@ async def telegram_webhook(request: Request):
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
     await dp.feed_update(bot, update)
-    return {"ok": True} 
+    return {"ok": True}
 
 @app.get("/")
 async def home():
-    return {"status": "J.A.R.V.I.S. Vercel serverida ishlamoqda"} 
-    @dp.message(Command("post"))
-async def cmd_post(message: Message, command: CommandObject):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("Janob, bu buyruq faqat tizim egasi uchun ruxsat etilgan.")
-        return
+    return {"status": "J.A.R.V.I.S. Vercel serverida ishlamoqda"}
 
-    if not command.args:
-        await message.answer(
-            "Janob, post mavzusini yozing.\n"
-            "Misol: `/post Startaplarda MVP nima uchun muhim?`",
-            parse_mode="Markdown"
-        )
-        return
-
-    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, janob...")
-
-    prompt = (
-        f"Telegram kanali uchun quyidagi mavzuda qiziqarli, o‘qishga qulay va "
-        f"professional post yozib ber:\nMavzu: {command.args}\n\n"
-        f"Talablar:\n"
-        f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
-        f"- Qisqa va lo‘nda abzaslar, kerakli joyda emoji ishlatilsin\n"
-        f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
-        f"- Ortiqcha kirish so‘zlarisiz ('Mana post:' demasdan) faqat tayyor post matnining o‘zini yoz."
-    )
-
-    try:
-        response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt
-        )
-        post_text = response.text.strip()
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
-                InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")
-            ]
-        ])
-
-        await wait_msg.edit_text(post_text, reply_markup=keyboard)
-    except Exception as e:
-        await wait_msg.edit_text(f"Xatolik yuz berdi: {e}")
-
-
-@dp.callback_query(F.data == "publish_post")
-async def on_publish_post(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Ruxsat yo‘q!", show_alert=True)
-        return
-
-    try:
-        await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
-        await callback.message.edit_text(
-            f"{callback.message.text}\n\n✅ *Kanalga muvaffaqiyatli joylandi!*",
-            parse_mode="Markdown"
-        )
-        await callback.answer("Kanalga joylandi!")
-    except Exception as e:
-        await callback.answer(f"Xatolik: {e}", show_alert=True)
-
-
-@dp.callback_query(F.data == "cancel_post")
-async def on_cancel_post(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Ruxsat yo‘q!", show_alert=True)
-        return
-
-    await callback.message.edit_text("❌ Post joylash bekor qilindi.")
-    await callback.answer("Bekor qilindi")
 
