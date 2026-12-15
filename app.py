@@ -9,7 +9,7 @@ from google.genai import types
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 7562010224)
 CHANNEL_ID = os.environ.get("CHANNEL_ID")
 
 bot = Bot(token=BOT_TOKEN)
@@ -25,16 +25,16 @@ SYSTEM_PROMPT = (
 )
 
 HELP_TEXT = (
-    "🤖 *J.A.R.V.I.S. Tizimi Buyruqlari, janob:*\n\n"
-    "• `/post [mavzu]` — Kanal uchun AI post tayyorlash va joylash\n"
-    "• `/tarjima [matn]` — O'zbek ↔ Ingliz/Rus tillariga tarjima\n"
-    "• `/qisqartir [matn]` — Uzun matnning asosiy mag'zini chiqarish\n"
-    "• `/kod [vazifa]` — Dasturlash bo'yicha kod yozish va xato tuzatish\n"
-    "• `/goya [mavzu]` — Startap va loyihalar uchun g'oyalar generatsiyasi\n"
-    "• `/tahlil [matn]` — Matnni tahrirlash va professional ko'rinishga keltirish\n"
-    "• `/reja [maqsad]` — Bosqichma-bosqich harakatlar rejasini tuzish\n"
-    "• `/yordam` — Buyruqlar ro'yxatini ko'rish\n\n"
-    "💡 *Shuningdek:* Oddiy matn, rasm (caption bilan yoki usiz) hamda ovozli xabar (voice) yuborishingiz mumkin."
+    "🤖 J.A.R.V.I.S. Tizimi Buyruqlari, janob:\n\n"
+    "• /post [mavzu] — Kanal uchun AI post tayyorlash va joylash\n"
+    "• /tarjima [matn] — O'zbek ↔ Ingliz/Rus tillariga tarjima\n"
+    "• /qisqartir [matn] — Uzun matnning asosiy mag'zini chiqarish\n"
+    "• /kod [vazifa] — Dasturlash bo'yicha kod yozish va xato tuzatish\n"
+    "• /goya [mavzu] — Startap va loyihalar uchun g'oyalar generatsiyasi\n"
+    "• /tahlil [matn] — Matnni tahrirlash va professional ko'rinishga keltirish\n"
+    "• /reja [maqsad] — Bosqichma-bosqich harakatlar rejasini tuzish\n"
+    "• /yordam — Buyruqlar ro'yxatini ko'rish\n\n"
+    "💡 Shuningdek: Oddiy matn, rasm hamda ovozli xabar yuborishingiz mumkin."
 )
 
 def generate_ai(contents, system_instruction=None):
@@ -53,30 +53,24 @@ def generate_ai(contents, system_instruction=None):
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
-    await message.answer(
-        "Tizim Vercel serverida 24/7 ishga tushdi, janob!\n\n" + HELP_TEXT,
-        parse_mode="Markdown"
-    )
+    await message.answer("Tizim Vercel serverida 24/7 ishga tushdi, janob!\n\n" + HELP_TEXT)
 
 @dp.message(Command("yordam"))
 async def cmd_help(message: Message):
-    await message.answer(HELP_TEXT, parse_mode="Markdown")
+    await message.answer(HELP_TEXT)
 
 @dp.message(Command("post"))
 async def cmd_post(message: Message, command: CommandObject):
-        if message.from_user.id != ADMIN_ID:
+    if message.from_user.id != ADMIN_ID:
         await message.answer(
-            f"Ruxsat yo‘q.\nSizning ID: `{message.from_user.id}`\nVercel ADMIN_ID: `{ADMIN_ID}`",
-            parse_mode="Markdown"
+            f"Ruxsat yo‘q.\nSizning ID: {message.from_user.id}\nVercel ADMIN_ID: {ADMIN_ID}"
         )
         return
-
 
     if not command.args:
         await message.answer(
             "Janob, post mavzusini yozing.\n"
-            "Misol: `/post Startaplarda MVP nima uchun muhim?`",
-            parse_mode="Markdown"
+            "Misol: /post Startaplarda MVP nima uchun muhim?"
         )
         return
 
@@ -115,8 +109,7 @@ async def on_publish_post(callback: CallbackQuery):
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
         await callback.message.edit_text(
-            f"{callback.message.text}\n\n✅ *Kanalga muvaffaqiyatli joylandi!*",
-            parse_mode="Markdown"
+            f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!"
         )
         await callback.answer("Kanalga joylandi!")
     except Exception as e:
@@ -134,7 +127,7 @@ async def on_cancel_post(callback: CallbackQuery):
 @dp.message(Command("tarjima"))
 async def cmd_translate(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, tarjima uchun matn yozing. Misol: `/tarjima Hello world`", parse_mode="Markdown")
+        await message.answer("Janob, tarjima uchun matn yozing. Misol: /tarjima Hello world")
         return
     text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
     await message.answer(text)
@@ -142,7 +135,7 @@ async def cmd_translate(message: Message, command: CommandObject):
 @dp.message(Command("qisqartir"))
 async def cmd_summarize(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qisqartirish uchun matn yuboring.", parse_mode="Markdown")
+        await message.answer("Janob, qisqartirish uchun matn yuboring.")
         return
     text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
     await message.answer(text)
@@ -150,7 +143,7 @@ async def cmd_summarize(message: Message, command: CommandObject):
 @dp.message(Command("kod"))
 async def cmd_code(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qanday kod kerakligini yozing. Misol: `/kod Python'da port skaner`", parse_mode="Markdown")
+        await message.answer("Janob, qanday kod kerakligini yozing. Misol: /kod Python'da port skaner")
         return
     text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -158,7 +151,7 @@ async def cmd_code(message: Message, command: CommandObject):
 @dp.message(Command("goya"))
 async def cmd_idea(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qaysi soha bo'yicha g'oya kerak? Misol: `/goya AI startap`", parse_mode="Markdown")
+        await message.answer("Janob, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
         return
     text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -166,7 +159,7 @@ async def cmd_idea(message: Message, command: CommandObject):
 @dp.message(Command("tahlil"))
 async def cmd_polish(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, tahrirlash uchun matn yuboring.", parse_mode="Markdown")
+        await message.answer("Janob, tahrirlash uchun matn yuboring.")
         return
     text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -174,7 +167,7 @@ async def cmd_polish(message: Message, command: CommandObject):
 @dp.message(Command("reja"))
 async def cmd_plan(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, maqsadni yozing. Misol: `/reja 1 oyda cybersecurity asoslarini o'rganish`", parse_mode="Markdown")
+        await message.answer("Janob, maqsadni yozing. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
         return
     text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
