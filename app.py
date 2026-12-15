@@ -109,38 +109,4 @@ async def on_publish_post(callback: CallbackQuery):
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
         await callback.message.edit_text(
-            f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!"
-        )
-        await callback.answer("Kanalga joylandi!")
-    except Exception as e:
-        await callback.answer(f"Xatolik: {e}", show_alert=True)
-
-@dp.callback_query(F.data == "cancel_post")
-async def on_cancel_post(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Ruxsat yo‘q!", show_alert=True)
-        return
-
-    await callback.message.edit_text("❌ Post joylash bekor qilindi.")
-    await callback.answer("Bekor qilindi")
-
-@dp.message(Command("tarjima"))
-async def cmd_translate(message: Message, command: CommandObject):
-    if not command.args:
-        await message.answer("Janob, tarjima uchun matn yozing. Misol: /tarjima Hello world")
-        return
-    text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
-    await message.answer(text)
-
-@dp.message(Command("qisqartir"))
-async def cmd_summarize(message: Message, command: CommandObject):
-    if not command.args:
-        await message.answer("Janob, qisqartirish uchun matn yuboring.")
-        return
-    text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
-    await message.answer(text)
-
-@dp.message(Command("kod"))
-async def cmd_code(message: Message, command: CommandObject):
-    if not command.args:
-        await message.answer("Janob, qanday kod kerakligini yozing. Misol: /kod Python'da port skaner")
+            f"{callback.message.text}\n\n✅ Kanalga muvaff
