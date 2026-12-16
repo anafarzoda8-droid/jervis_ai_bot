@@ -97,7 +97,7 @@ def kv_set(key, value):
 def generate_ai(contents, system_instruction=None):
     config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
     last_err = None
-    for model_name in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+    for model_name in ["gemini-3.8-flash", "gemini-2.5-flash"]:
         try:
             response = ai_client.models.generate_content(
                 model=model_name,
@@ -108,6 +108,8 @@ def generate_ai(contents, system_instruction=None):
         except Exception as e:
             last_err = e
     raise last_err
+
+       
 
 
 @dp.message(CommandStart())
