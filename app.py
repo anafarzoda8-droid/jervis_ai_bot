@@ -7,6 +7,8 @@ from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, 
 from google import genai
 from google.genai import types
 
+app = FastAPI()
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 7562010224)
@@ -15,8 +17,6 @@ CHANNEL_ID = os.environ.get("CHANNEL_ID")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
-
-app = FastAPI()
 
 SYSTEM_PROMPT = (
     "Sen J.A.R.V.I.S. — aqlli va tezkor sun'iy intellekt yordamchisan. "
@@ -39,6 +39,7 @@ HELP_TEXT = (
 
 def generate_ai(contents, system_instruction=None):
     config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
+    last_err = None
     for model_name in ["gemini-3.5-flash-lite", "gemini-2.5-flash"]:
         try:
             response = ai_client.models.generate_content(
@@ -109,4 +110,122 @@ async def on_publish_post(callback: CallbackQuery):
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
         await callback.message.edit_text(
-            f"{callback.message.text}\n\n✅ Kanalga muvaff
+            f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!"
+        )
+        await callback.answer("Kanalga joylandi!")
+    except Exception as e:
+        await callback.answer(f"Xatolik: {e}", show_alert=True)
+
+@dp.callback_query(F.data == "cancel_post")
+async def on_cancel_post(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+
+    await callback.message.edit_text("❌ Post joylash bekor qilindi.")
+    await callback.answer("Bekor qilindi")
+
+@dp.message(Command("tarjima"))
+async def cmd_translate(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, tarjima uchun matn yozing. Misol: /tarjima Hello world")
+        return
+    text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
+    await message.answer(text)
+
+@dp.message(Command("qisqartir"))
+async def cmd_summarize(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, qisqartirish uchun matn yuboring.")
+        return
+    text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
+    await message.answer(text)
+
+@dp.message(Command("kod"))
+async def cmd_code(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, qanday kod kerakligini yozing. Misol: /kod Python'da port skaner")
+        return
+    text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
+    await message.answer(text)
+
+@dp.message(Command("goya"))
+async def cmd_idea(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
+        return
+    text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
+    await message.answer(text)
+
+@dp.message(Command("tahlil"))
+async def cmd_polish(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, tahrirlash uchun matn yuboring.")
+        return
+    text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
+    await message.answer(text)
+
+@dp.message(Command("reja"))
+async def cmd_plan(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Janob, maqsadni yozing. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
+        return
+    text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
+    await message.answer(text)
+
+@dp.message(F.photo)
+async def handle_photo(message: Message):
+    photo_path = os.path.join(tempfile.gettempdir(), f"photo_{message.from_user.id}.jpg")
+    try:
+        photo = message.photo[-1]
+        file = await bot.get_file(photo.file_id)
+        await bot.download_file(file.file_path, photo_path)
+
+        with open(photo_path, "rb") as f:
+            img_bytes = f.read()
+
+        prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
+        text = generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Rasmni o'qishda xatolik: {e}")
+    finally:
+        if os.path.exists(photo_path):
+            os.remove(photo_path)
+
+@dp.message(F.voice)
+async def handle_voice(message: Message):
+    voice_path = os.path.join(tempfile.gettempdir(), f"voice_{message.from_user.id}.ogg")
+    try:
+        file = await bot.get_file(message.voice.file_id)
+        await bot.download_file(file.file_path, voice_path)
+
+        with open(voice_path, "rb") as f:
+            audio_bytes = f.read()
+
+        text = generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Ovozni o'qishda xatolik: {e}")
+    finally:
+        if os.path.exists(voice_path):
+            os.remove(voice_path)
+
+@dp.message(F.text)
+async def handle_text(message: Message):
+    try:
+        text = generate_ai(message.text, SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
+
+@app.post("/")
+async def telegram_webhook(request: Request):
+    data = await request.json()
+    update = Update.model_validate(data, context={"bot": bot})
+    await dp.feed_update(bot, update)
+    return {"ok": True}
+
+@app.get("/")
+async def home():
+    return {"status": "J.A.R.V.I.S. Vercel serverida ishlamoqda"}
