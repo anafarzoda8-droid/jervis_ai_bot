@@ -394,6 +394,36 @@ async def check_cron():
                 )
                 kv_set("jarvis_last_sched_date", today_str)
                 sent_count += 1
+# --- Upstash Redis xotira funksiyalari ---
+def kv_get(key, default):
+    if not KV_URL or not KV_TOKEN:
+        return default
+    try:
+        r = requests.get(
+            f"{KV_URL}/get/{key}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            timeout=5
+        )
+        res = r.json().get("result")
+        if res is None:
+            return default
+        return json.loads(res) if isinstance(res, str) else res
+    except Exception:
+        return default
+
+def kv_set(key, value):
+    if not KV_URL or not KV_TOKEN:
+        return False
+    try:
+        r = requests.post(
+            f"{KV_URL}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            json=["SET", key, json.dumps(value)],
+            timeout=5
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
 
     # 2. Vaqti kelgan eslatmalar va tadbirlarni tekshirish
     reminders = kv_get("jarvis_reminders", [])
@@ -427,4 +457,4 @@ async def telegram_webhook(request: Request):
 
 @app.get("/")
 async def home():
-    return {"status": "J.A.R.V.I.S. Vercel serverida ishlamoqda"}
+    return {"status": "J.A.R.V.I.S. Vercel serverida ishlamoqda"} 
