@@ -1,5 +1,6 @@
 import os
 import json
+import asyncio
 import tempfile
 import requests
 from datetime import datetime, timezone, timedelta
@@ -8,7 +9,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from google import genai
-from google.genai import types
+from google.genai import types, errors
 
 app = FastAPI()
 
@@ -20,6 +21,8 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 KV_URL = os.environ.get("KV_REST_API_URL", "")
 KV_TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
+
+AI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
 UZ_TZ = timezone(timedelta(hours=5))
 
@@ -100,11 +103,22 @@ async def generate_ai(contents, system_instruction=None):
         system_instruction=system_instruction,
         thinking_config=types.ThinkingConfig(thinking_level="minimal")
     )
-    response = await ai_client.aio.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=contents,
-        config=config
-    )
+    # band bo'lsa qayta urinadi, keyin zaxira modelga o'tadi
+    for attempt, model in enumerate(AI_MODELS):
+        try:
+            response = await ai_client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config
+            )
+            break
+        except errors.APIError as e:
+            if e.code not in (429, 500, 503, 504):
+                raise
+            if attempt == len(AI_MODELS) - 1:
+                raise RuntimeError("AI serveri hozir band, bro. 1-2 daqiqadan keyin qayta urinib ko'r.") from e
+            await asyncio.sleep(1.5)
+
     if not response.text:
         raise ValueError("AI bo'sh javob qaytardi, qayta urinib ko'r")
     return response.text
