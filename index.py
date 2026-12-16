@@ -28,12 +28,12 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SYSTEM_PROMPT = (
     "Sen J.A.R.V.I.S. — aqlli va tezkor sun'iy intellekt yordamchisan. "
-    "Foydalanuvchiga 'janob' deb murojaat qil, javoblaringni o'zbek tilida, "
-    "aniq, professional va tushunarli ber."
+    "Foydalanuvchiga 'bro' deb murojaat qil, javoblaringni o'zbek tilida, "
+    "samimiy, aniq, professional va tushunarli ber."
 )
 
 HELP_TEXT = (
-    "🤖 J.A.R.V.I.S. Tizimi Buyruqlari, janob:\n\n"
+    "🤖 J.A.R.V.I.S. Tizimi Buyruqlari, bro:\n\n"
     "📅 Dars jadvali va Eslatmalar:\n"
     "• /jadval — Bugungi va haftalik dars jadvalini ko'rish\n"
     "• /jadval_qosh [kun | darslar] — Kunlik dars jadvalini saqlash\n"
@@ -112,7 +112,7 @@ def generate_ai(contents, system_instruction=None):
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
-    await message.answer("Tizim Vercel serverida 24/7 ishga tushdi, janob!\n\n" + HELP_TEXT)
+    await message.answer("Tizim Vercel serverida 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
 
 
 @dp.message(Command("yordam"))
@@ -126,7 +126,7 @@ async def cmd_add_schedule(message: Message, command: CommandObject):
         return
     if not command.args or "|" not in command.args:
         await message.answer(
-            "Janob, format quyidagicha bo'lishi kerak:\n"
+            "Bro, format quyidagicha bo'lishi kerak:\n"
             "/jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
         )
         return
@@ -134,16 +134,16 @@ async def cmd_add_schedule(message: Message, command: CommandObject):
     day_raw, lessons_raw = [x.strip() for x in command.args.split("|", 1)]
     day_key = day_raw.capitalize()
     if day_key not in DAYS_UZ.values():
-        await message.answer("Kun nomini to'g'ri yozing: Dushanba, Seshanba, Chorshanba, Payshanba, Juma, Shanba, Yakshanba")
+        await message.answer("Kun nomini to'g'ri yoz, bro: Dushanba, Seshanba, Chorshanba, Payshanba, Juma, Shanba, Yakshanba")
         return
 
     schedule = kv_get("jarvis_schedule", {})
     schedule[day_key] = lessons_raw
     ok = kv_set("jarvis_schedule", schedule)
     if ok:
-        await message.answer(f"✅ {day_key} kuni dars jadvali saqlandi, janob:\n{lessons_raw}")
+        await message.answer(f"✅ {day_key} kuni dars jadvali saqlandi, bro:\n{lessons_raw}")
     else:
-        await message.answer("❌ Bazaga saqlashda xatolik yuz berdi. Vercel Environment Variables ni tekshiring.")
+        await message.answer("❌ Bazaga saqlashda xatolik yuz berdi, bro. Vercel Environment Variables ni tekshir.")
 
 
 @dp.message(Command("jadval"))
@@ -151,7 +151,7 @@ async def cmd_show_schedule(message: Message):
     schedule = kv_get("jarvis_schedule", {})
     if not schedule:
         await message.answer(
-            "Hozircha dars jadvali kiritilmagan, janob.\n"
+            "Hozircha dars jadvali kiritilmagan, bro.\n"
             "Qo'shish uchun: /jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
         )
         return
@@ -175,7 +175,7 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
         return
     if not command.args:
         await message.answer(
-            "Janob, eslatma vaqti va matnini yozing:\n"
+            "Bro, eslatma vaqti va matnini yoz:\n"
             "• Bugun uchun: /eslatma 18:30 Speaking Club tayyorgarlik\n"
             "• Boshqa sana uchun: /eslatma 20.12 14:00 Startup Demo Day"
         )
@@ -198,7 +198,7 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
             raise ValueError("Format xato")
     except Exception:
         await message.answer(
-            "Vaqtni to'g'ri formatda yozing, janob:\n"
+            "Vaqtni to'g'ri formatda yoz, bro:\n"
             "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 20.12 14:00 Demo Day"
         )
         return
@@ -211,16 +211,16 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
     })
     ok = kv_set("jarvis_reminders", reminders)
     if ok:
-        await message.answer(f"⏰ Eslatma o'rnatildi, janob:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')}\n📝 {text}")
+        await message.answer(f"⏰ Eslatma o'rnatildi, bro:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')}\n📝 {text}")
     else:
-        await message.answer("❌ Bazaga yozilmadi! KV_REST_API_URL yoki KV_REST_API_TOKEN topilmadi.")
+        await message.answer("❌ Bazaga yozilmadi, bro! KV_REST_API_URL yoki KV_REST_API_TOKEN topilmadi.")
 
 
 @dp.message(Command("eslatmalar"))
 async def cmd_list_reminders(message: Message):
     reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
     if not reminders:
-        await message.answer("Hozircha faol eslatmalar yo'q, janob.")
+        await message.answer("Hozircha faol eslatmalar yo'q, bro.")
         return
 
     lines = ["⏰ FAOL ESLATMALAR VA TADBIRLAR:\n"]
@@ -235,15 +235,15 @@ async def cmd_delete_reminder(message: Message, command: CommandObject):
         return
     reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
     if not command.args or not command.args.isdigit():
-        await message.answer("O'chirish uchun raqamni yozing: /eslatma_ochir 1")
+        await message.answer("O'chirish uchun raqamni yoz, bro: /eslatma_ochir 1")
         return
     idx = int(command.args) - 1
     if idx < 0 or idx >= len(reminders):
-        await message.answer("Bunday raqamli eslatma topilmadi, janob.")
+        await message.answer("Bunday raqamli eslatma topilmadi, bro.")
         return
     removed = reminders.pop(idx)
     kv_set("jarvis_reminders", reminders)
-    await message.answer(f"🗑 O'chirildi: {removed['text']}")
+    await message.answer(f"🗑 O'chirildi, bro: {removed['text']}")
 
 
 @dp.message(Command("post"))
@@ -253,10 +253,10 @@ async def cmd_post(message: Message, command: CommandObject):
         return
 
     if not command.args:
-        await message.answer("Janob, post mavzusini yozing.\nMisol: /post Startaplarda MVP nima uchun muhim?")
+        await message.answer("Bro, post mavzusini yoz.\nMisol: /post Startaplarda MVP nima uchun muhim?")
         return
 
-    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, janob...")
+    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
     prompt = (
         f"Telegram kanali uchun quyidagi mavzuda qiziqarli, o‘qishga qulay va "
         f"professional post yozib ber:\nMavzu: {command.args}\n\n"
@@ -287,7 +287,7 @@ async def on_publish_post(callback: CallbackQuery):
         return
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
-        await callback.message.edit_text(f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!")
+        await callback.message.edit_text(f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi, bro!")
         await callback.answer("Kanalga joylandi!")
     except Exception as e:
         await callback.answer(f"Xatolik: {e}", show_alert=True)
@@ -298,14 +298,14 @@ async def on_cancel_post(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Ruxsat yo‘q!", show_alert=True)
         return
-    await callback.message.edit_text("❌ Post joylash bekor qilindi.")
+    await callback.message.edit_text("❌ Post joylash bekor qilindi, bro.")
     await callback.answer("Bekor qilindi")
 
 
 @dp.message(Command("tarjima"))
 async def cmd_translate(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, tarjima uchun matn yozing. Misol: /tarjima Hello world")
+        await message.answer("Bro, tarjima uchun matn yoz. Misol: /tarjima Hello world")
         return
     text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
     await message.answer(text)
@@ -314,7 +314,7 @@ async def cmd_translate(message: Message, command: CommandObject):
 @dp.message(Command("qisqartir"))
 async def cmd_summarize(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qisqartirish uchun matn yuboring.")
+        await message.answer("Bro, qisqartirish uchun matn yubor.")
         return
     text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
     await message.answer(text)
@@ -323,7 +323,7 @@ async def cmd_summarize(message: Message, command: CommandObject):
 @dp.message(Command("kod"))
 async def cmd_code(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qanday kod kerakligini yozing. Misol: /kod Python'da port skaner")
+        await message.answer("Bro, qanday kod kerakligini yoz. Misol: /kod Python'da port skaner")
         return
     text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -332,7 +332,7 @@ async def cmd_code(message: Message, command: CommandObject):
 @dp.message(Command("goya"))
 async def cmd_idea(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
+        await message.answer("Bro, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
         return
     text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -341,7 +341,7 @@ async def cmd_idea(message: Message, command: CommandObject):
 @dp.message(Command("tahlil"))
 async def cmd_polish(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, tahrirlash uchun matn yuboring.")
+        await message.answer("Bro, tahrirlash uchun matn yubor.")
         return
     text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -350,7 +350,7 @@ async def cmd_polish(message: Message, command: CommandObject):
 @dp.message(Command("reja"))
 async def cmd_plan(message: Message, command: CommandObject):
     if not command.args:
-        await message.answer("Janob, maqsadni yozing. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
+        await message.answer("Bro, maqsadni yoz. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
         return
     text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
     await message.answer(text)
@@ -415,7 +415,7 @@ async def check_cron():
             if day_name in schedule:
                 await bot.send_message(
                     chat_id=ADMIN_ID,
-                    text=f"🌅 Xayrli tong, janob!\n📅 Bugungi ({day_name}) dars jadvalingiz:\n\n{schedule[day_name]}"
+                    text=f"🌅 Xayrli tong, bro!\n📅 Bugungi ({day_name}) dars jadvalingiz:\n\n{schedule[day_name]}"
                 )
                 kv_set("jarvis_last_sched_date", today_str)
                 sent_count += 1
@@ -430,7 +430,7 @@ async def check_cron():
         if now_uz >= target_dt:
             await bot.send_message(
                 chat_id=ADMIN_ID,
-                text=f"🔔 ESLATMA, JANOB!\n\n📌 {r['text']}\n🕒 Belgilangan vaqt: {r['time']}"
+                text=f"🔔 ESLATMA, BRO!\n\n📌 {r['text']}\n🕒 Belgilangan vaqt: {r['time']}"
             )
             updated = True
             sent_count += 1
@@ -462,5 +462,3 @@ async def home():
         "status": "J.A.R.V.I.S. Vercel serverida ishlamoqda",
         "kv_connected": bool(KV_URL and KV_TOKEN)
     }
-
-
