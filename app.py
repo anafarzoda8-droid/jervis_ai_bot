@@ -12,6 +12,8 @@ from google.genai import types
 
 app = FastAPI()
 
+app = FastAPI()
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or os.environ.get("Admin_Id") or 7562010224)
