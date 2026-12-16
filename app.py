@@ -1,5 +1,8 @@
 import os
+import json
 import tempfile
+import requests
+from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Request
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject
@@ -14,6 +17,11 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 7562010224)
 CHANNEL_ID = os.environ.get("CHANNEL_ID")
 
+KV_URL = os.environ.get("KV_REST_API_URL")
+KV_TOKEN = os.environ.get("KV_REST_API_TOKEN")
+
+UZ_TZ = timezone(timedelta(hours=5))
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -26,6 +34,13 @@ SYSTEM_PROMPT = (
 
 HELP_TEXT = (
     "🤖 J.A.R.V.I.S. Tizimi Buyruqlari, janob:\n\n"
+    "📅 Dars jadvali va Eslatmalar:\n"
+    "• /jadval — Bugungi va haftalik dars jadvalini ko'rish\n"
+    "• /jadval_qosh [kun | darslar] — Kunlik dars jadvalini saqlash\n"
+    "• /eslatma [vaqt matn] — Tadbir yoki vazifaga eslatma qo'yish\n"
+    "• /eslatmalar — Faol eslatmalar ro'yxati\n"
+    "• /eslatma_ochir [raqam] — Eslatmani o'chirish\n\n"
+    "⚡ AI va Kanal vositalari:\n"
     "• /post [mavzu] — Kanal uchun AI post tayyorlash va joylash\n"
     "• /tarjima [matn] — O'zbek ↔ Ingliz/Rus tillariga tarjima\n"
     "• /qisqartir [matn] — Uzun matnning asosiy mag'zini chiqarish\n"
@@ -33,9 +48,47 @@ HELP_TEXT = (
     "• /goya [mavzu] — Startap va loyihalar uchun g'oyalar generatsiyasi\n"
     "• /tahlil [matn] — Matnni tahrirlash va professional ko'rinishga keltirish\n"
     "• /reja [maqsad] — Bosqichma-bosqich harakatlar rejasini tuzish\n"
-    "• /yordam — Buyruqlar ro'yxatini ko'rish\n\n"
-    "💡 Shuningdek: Oddiy matn, rasm hamda ovozli xabar yuborishingiz mumkin."
+    "• /yordam — Buyruqlar ro'yxatini ko'rish"
 )
+
+DAYS_UZ = {
+    0: "Dushanba",
+    1: "Seshanba",
+    2: "Chorshanba",
+    3: "Payshanba",
+    4: "Juma",
+    5: "Shanba",
+    6: "Yakshanba"
+}
+
+# --- Upstash Redis xotira funksiyalari ---
+def kv_get(key, default):
+    if not KV_URL or not KV_TOKEN:
+        return default
+    try:
+        r = requests.get(
+            f"{KV_URL}/get/{key}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            timeout=5
+        )
+        res = r.json().get("result")
+        return json.loads(res) if res else default
+    except Exception:
+        return default
+
+def kv_set(key, value):
+    if not KV_URL or not KV_TOKEN:
+        return False
+    try:
+        requests.post(
+            f"{KV_URL}/set/{key}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            data=json.dumps(value),
+            timeout=5
+        )
+        return True
+    except Exception:
+        return False
 
 def generate_ai(contents, system_instruction=None):
     config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
@@ -60,23 +113,135 @@ async def cmd_start(message: Message):
 async def cmd_help(message: Message):
     await message.answer(HELP_TEXT)
 
+# --- DARS JADVALI BUYRUQLARI ---
+@dp.message(Command("jadval_qosh"))
+async def cmd_add_schedule(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args or "|" not in command.args:
+        await message.answer(
+            "Janob, format quyidagicha bo'lishi kerak:\n"
+            "/jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
+        )
+        return
+
+    day_raw, lessons_raw = [x.strip() for x in command.args.split("|", 1)]
+    day_key = day_raw.capitalize()
+    if day_key not in DAYS_UZ.values():
+        await message.answer("Kun nomini to'g'ri yozing: Dushanba, Seshanba, Chorshanba, Payshanba, Juma, Shanba, Yakshanba")
+        return
+
+    schedule = kv_get("jarvis_schedule", {})
+    schedule[day_key] = lessons_raw
+    kv_set("jarvis_schedule", schedule)
+    await message.answer(f"✅ {day_key} kuni dars jadvali saqlandi, janob:\n{lessons_raw}")
+
+@dp.message(Command("jadval"))
+async def cmd_show_schedule(message: Message):
+    schedule = kv_get("jarvis_schedule", {})
+    if not schedule:
+        await message.answer(
+            "Hozircha dars jadvali kiritilmagan, janob.\n"
+            "Qo'shish uchun: /jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
+        )
+        return
+
+    now_uz = datetime.now(UZ_TZ)
+    today_name = DAYS_UZ[now_uz.weekday()]
+    today_lessons = schedule.get(today_name, "Bugun dars yo'q")
+
+    lines = [f"📅 BUGUN ({today_name}):\n{today_lessons}\n", "📚 HAFTALIK JADVAL:"]
+    for idx in range(7):
+        d = DAYS_UZ[idx]
+        if d in schedule:
+            lines.append(f"• {d}: {schedule[d]}")
+
+    await message.answer("\n".join(lines))
+
+# --- ESLATMA VA TADBIRLAR BUYRUQLARI ---
+@dp.message(Command("eslatma"))
+async def cmd_add_reminder(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer(
+            "Janob, eslatma vaqti va matnini yozing:\n"
+            "• Bugun uchun: /eslatma 18:30 Speaking Club tayyorgarlik\n"
+            "• Boshqa sana uchun: /eslatma 20.12 14:00 Startup Demo Day"
+        )
+        return
+
+    now_uz = datetime.now(UZ_TZ)
+    parts = command.args.strip().split()
+    try:
+        if len(parts) >= 3 and "." in parts[0] and ":" in parts[1]:
+            dt_str = f"{parts[0]}.{now_uz.year} {parts[1]}"
+            target_dt = datetime.strptime(dt_str, "%d.%m.%Y %H:%M").replace(tzinfo=UZ_TZ)
+            text = " ".join(parts[2:])
+        elif len(parts) >= 2 and ":" in parts[0]:
+            t_obj = datetime.strptime(parts[0], "%H:%M")
+            target_dt = now_uz.replace(hour=t_obj.hour, minute=t_obj.minute, second=0, microsecond=0)
+            if target_dt <= now_uz:
+                target_dt += timedelta(days=1)
+            text = " ".join(parts[1:])
+        else:
+            raise ValueError("Format xato")
+    except Exception:
+        await message.answer(
+            "Vaqtni to'g'ri formatda yozing, janob:\n"
+            "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 20.12 14:00 Demo Day"
+        )
+        return
+
+    reminders = kv_get("jarvis_reminders", [])
+    reminders.append({
+        "time": target_dt.strftime("%Y-%m-%d %H:%M"),
+        "text": text,
+        "sent": False
+    })
+    kv_set("jarvis_reminders", reminders)
+    await message.answer(f"⏰ Eslatma o'rnatildi, janob:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')}\n📝 {text}")
+
+@dp.message(Command("eslatmalar"))
+async def cmd_list_reminders(message: Message):
+    reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
+    if not reminders:
+        await message.answer("Hozircha faol eslatmalar yo'q, janob.")
+        return
+
+    lines = ["⏰ FAOL ESLATMALAR VA TADBIRLAR:\n"]
+    for i, r in enumerate(reminders, 1):
+        lines.append(f"{i}. [{r['time']}] — {r['text']}")
+    await message.answer("\n".join(lines))
+
+@dp.message(Command("eslatma_ochir"))
+async def cmd_delete_reminder(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
+    if not command.args or not command.args.isdigit():
+        await message.answer("O'chirish uchun raqamni yozing: /eslatma_ochir 1")
+        return
+    idx = int(command.args) - 1
+    if idx < 0 or idx >= len(reminders):
+        await message.answer("Bunday raqamli eslatma topilmadi, janob.")
+        return
+    removed = reminders.pop(idx)
+    kv_set("jarvis_reminders", reminders)
+    await message.answer(f"🗑 O'chirildi: {removed['text']}")
+
+# --- KANALGA POST JOYLASH ---
 @dp.message(Command("post"))
 async def cmd_post(message: Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID:
-        await message.answer(
-            f"Ruxsat yo‘q.\nSizning ID: {message.from_user.id}\nVercel ADMIN_ID: {ADMIN_ID}"
-        )
+        await message.answer(f"Ruxsat yo‘q. Sizning ID: {message.from_user.id}")
         return
 
     if not command.args:
-        await message.answer(
-            "Janob, post mavzusini yozing.\n"
-            "Misol: /post Startaplarda MVP nima uchun muhim?"
-        )
+        await message.answer("Janob, post mavzusini yozing.\nMisol: /post Startaplarda MVP nima uchun muhim?")
         return
 
     wait_msg = await message.answer("⏳ Post tayyorlanmoqda, janob...")
-
     prompt = (
         f"Telegram kanali uchun quyidagi mavzuda qiziqarli, o‘qishga qulay va "
         f"professional post yozib ber:\nMavzu: {command.args}\n\n"
@@ -89,14 +254,12 @@ async def cmd_post(message: Message, command: CommandObject):
 
     try:
         post_text = generate_ai(prompt).strip()
-
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
                 InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")
             ]
         ])
-
         await wait_msg.edit_text(post_text, reply_markup=keyboard)
     except Exception as e:
         await wait_msg.edit_text(f"Xatolik yuz berdi: {e}")
@@ -106,12 +269,9 @@ async def on_publish_post(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Ruxsat yo‘q!", show_alert=True)
         return
-
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=callback.message.text)
-        await callback.message.edit_text(
-            f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!"
-        )
+        await callback.message.edit_text(f"{callback.message.text}\n\n✅ Kanalga muvaffaqiyatli joylandi!")
         await callback.answer("Kanalga joylandi!")
     except Exception as e:
         await callback.answer(f"Xatolik: {e}", show_alert=True)
@@ -121,7 +281,6 @@ async def on_cancel_post(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Ruxsat yo‘q!", show_alert=True)
         return
-
     await callback.message.edit_text("❌ Post joylash bekor qilindi.")
     await callback.answer("Bekor qilindi")
 
@@ -180,10 +339,8 @@ async def handle_photo(message: Message):
         photo = message.photo[-1]
         file = await bot.get_file(photo.file_id)
         await bot.download_file(file.file_path, photo_path)
-
         with open(photo_path, "rb") as f:
             img_bytes = f.read()
-
         prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
         text = generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
         await message.answer(text)
@@ -199,10 +356,8 @@ async def handle_voice(message: Message):
     try:
         file = await bot.get_file(message.voice.file_id)
         await bot.download_file(file.file_path, voice_path)
-
         with open(voice_path, "rb") as f:
             audio_bytes = f.read()
-
         text = generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
@@ -218,6 +373,50 @@ async def handle_text(message: Message):
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
+
+# --- AVTOMATIK ESLATMA VA DARS JADVALI TEKSHIRUVCHI ENDPOINT ---
+@app.get("/cron")
+async def check_cron():
+    now_uz = datetime.now(UZ_TZ)
+    today_str = now_uz.strftime("%Y-%m-%d")
+    sent_count = 0
+
+    # 1. Ertalabki dars jadvali (soat 07:00 - 07:59 oralig'ida kuniga 1 marta)
+    if now_uz.hour == 7:
+        last_sched_date = kv_get("jarvis_last_sched_date", "")
+        if last_sched_date != today_str:
+            schedule = kv_get("jarvis_schedule", {})
+            day_name = DAYS_UZ[now_uz.weekday()]
+            if day_name in schedule:
+                await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=f"🌅 Xayrli tong, janob!\n📅 Bugungi ({day_name}) dars jadvalingiz:\n\n{schedule[day_name]}"
+                )
+                kv_set("jarvis_last_sched_date", today_str)
+                sent_count += 1
+
+    # 2. Vaqti kelgan eslatmalar va tadbirlarni tekshirish
+    reminders = kv_get("jarvis_reminders", [])
+    updated = False
+    active_reminders = []
+    for r in reminders:
+        if r.get("sent"):
+            continue
+        target_dt = datetime.strptime(r["time"], "%Y-%m-%d %H:%M").replace(tzinfo=UZ_TZ)
+        if now_uz >= target_dt:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"🔔 ESLATMA, JANOB!\n\n📌 {r['text']}\n🕒 Belgilangan vaqt: {r['time']}"
+            )
+            updated = True
+            sent_count += 1
+        else:
+            active_reminders.append(r)
+
+    if updated:
+        kv_set("jarvis_reminders", active_reminders)
+
+    return {"ok": True, "checked_at": now_uz.strftime("%Y-%m-%d %H:%M"), "sent": sent_count}
 
 @app.post("/")
 async def telegram_webhook(request: Request):
