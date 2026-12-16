@@ -108,7 +108,8 @@ def generate_ai(contents, system_instruction=None):
         except Exception as e:
             last_err = e
     raise last_err
-    
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer("Tizim Vercel serverida 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
@@ -306,8 +307,11 @@ async def cmd_translate(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, tarjima uchun matn yoz. Misol: /tarjima Hello world")
         return
-    text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(Command("qisqartir"))
@@ -315,8 +319,11 @@ async def cmd_summarize(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qisqartirish uchun matn yubor.")
         return
-    text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(Command("kod"))
@@ -324,8 +331,11 @@ async def cmd_code(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qanday kod kerakligini yoz. Misol: /kod Python'da port skaner")
         return
-    text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(Command("goya"))
@@ -333,8 +343,11 @@ async def cmd_idea(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
         return
-    text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(Command("tahlil"))
@@ -342,8 +355,11 @@ async def cmd_polish(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, tahrirlash uchun matn yubor.")
         return
-    text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(Command("reja"))
@@ -351,8 +367,11 @@ async def cmd_plan(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, maqsadni yoz. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
         return
-    text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
-    await message.answer(text)
+    try:
+        text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @dp.message(F.photo)
