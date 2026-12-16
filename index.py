@@ -29,7 +29,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 SYSTEM_PROMPT = (
     "Sen J.A.R.V.I.S. — aqlli va tezkor sun'iy intellekt yordamchisan. "
     "Foydalanuvchiga 'bro' deb murojaat qil, javoblaringni o'zbek tilida, "
-    "samimiy, aniq, professional va tushunarli ber."
+    "samimiy, aniq, lo'nda va tushunarli ber."
 )
 
 HELP_TEXT = (
@@ -69,7 +69,7 @@ def kv_get(key, default):
         r = requests.get(
             f"{KV_URL}/get/{key}",
             headers={"Authorization": f"Bearer {KV_TOKEN}"},
-            timeout=5
+            timeout=4
         )
         res = r.json().get("result")
         if res is None:
@@ -87,27 +87,24 @@ def kv_set(key, value):
             f"{KV_URL}",
             headers={"Authorization": f"Bearer {KV_TOKEN}"},
             json=["SET", key, json.dumps(value)],
-            timeout=5
+            timeout=4
         )
         return r.status_code == 200
     except Exception:
         return False
 
 
-def generate_ai(contents, system_instruction=None):
-    config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
-    last_err = None
-    for model_name in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"]:
-        try:
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config
-            )
-            return response.text
-        except Exception as e:
-            last_err = e
-    raise last_err
+async def generate_ai(contents, system_instruction=None):
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        thinking_config=types.ThinkingConfig(thinking_budget=0)
+    )
+    response = await ai_client.aio.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=contents,
+        config=config
+    )
+    return response.text
 
 
 @dp.message(CommandStart())
@@ -268,7 +265,7 @@ async def cmd_post(message: Message, command: CommandObject):
     )
 
     try:
-        post_text = generate_ai(prompt).strip()
+        post_text = (await generate_ai(prompt)).strip()
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
@@ -308,7 +305,7 @@ async def cmd_translate(message: Message, command: CommandObject):
         await message.answer("Bro, tarjima uchun matn yoz. Misol: /tarjima Hello world")
         return
     try:
-        text = generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
+        text = await generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -320,7 +317,7 @@ async def cmd_summarize(message: Message, command: CommandObject):
         await message.answer("Bro, qisqartirish uchun matn yubor.")
         return
     try:
-        text = generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
+        text = await generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -332,7 +329,7 @@ async def cmd_code(message: Message, command: CommandObject):
         await message.answer("Bro, qanday kod kerakligini yoz. Misol: /kod Python'da port skaner")
         return
     try:
-        text = generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
+        text = await generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -344,7 +341,7 @@ async def cmd_idea(message: Message, command: CommandObject):
         await message.answer("Bro, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
         return
     try:
-        text = generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
+        text = await generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -356,7 +353,7 @@ async def cmd_polish(message: Message, command: CommandObject):
         await message.answer("Bro, tahrirlash uchun matn yubor.")
         return
     try:
-        text = generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
+        text = await generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -368,7 +365,7 @@ async def cmd_plan(message: Message, command: CommandObject):
         await message.answer("Bro, maqsadni yoz. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
         return
     try:
-        text = generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
+        text = await generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
@@ -384,7 +381,7 @@ async def handle_photo(message: Message):
         with open(photo_path, "rb") as f:
             img_bytes = f.read()
         prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
-        text = generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
+        text = await generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Rasmni o'qishda xatolik: {e}")
@@ -401,7 +398,7 @@ async def handle_voice(message: Message):
         await bot.download_file(file.file_path, voice_path)
         with open(voice_path, "rb") as f:
             audio_bytes = f.read()
-        text = generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
+        text = await generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Ovozni o'qishda xatolik: {e}")
@@ -413,7 +410,7 @@ async def handle_voice(message: Message):
 @dp.message(F.text)
 async def handle_text(message: Message):
     try:
-        text = generate_ai(message.text, SYSTEM_PROMPT)
+        text = await generate_ai(message.text, SYSTEM_PROMPT)
         await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
