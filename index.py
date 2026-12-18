@@ -10,11 +10,16 @@ from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from google import genai
 from google.genai import types, errors
+from openai import AsyncOpenAI 
+from openai import AsyncOpenAI
 
 app = FastAPI()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+from openai import AsyncOpenAI
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or os.environ.get("Admin_Id") or 7562010224)
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
@@ -440,6 +445,22 @@ async def handle_text(message: Message):
         await send_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
+async def generate_ai(contents, system_instruction=None):
+    messages = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    
+    # Agar oddiy matn bo'lsa
+    if isinstance(contents, str):
+        messages.append({"role": "user", "content": contents})
+    else:
+        messages.append({"role": "user", "content": str(contents)})
+
+    response = await ai_client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=messages,
+    )
+    return response.choices[0].message.content
 
 
 @app.get("/cron")
