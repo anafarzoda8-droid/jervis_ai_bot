@@ -33,7 +33,7 @@ UZ_TZ = timezone(timedelta(hours=5))
 
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
-ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
 SYSTEM_PROMPT = (
     "Sen J.A.R.V.I.S. — aqlli va tezkor sun'iy intellekt yordamchisan. "
