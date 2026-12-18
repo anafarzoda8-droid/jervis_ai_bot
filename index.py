@@ -1,39 +1,30 @@
 import os
 import json
-import asyncio
 import tempfile
 import requests
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from google import genai
-from google.genai import types, errors
-from openai import AsyncOpenAI 
-from openai import AsyncOpenAI
+from google.genai import types
 
 app = FastAPI()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-from openai import AsyncOpenAI
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
-
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or os.environ.get("Admin_Id") or 7562010224)
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 KV_URL = os.environ.get("KV_REST_API_URL", "")
 KV_TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
-
-AI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
 UZ_TZ = timezone(timedelta(hours=5))
 
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
-ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SYSTEM_PROMPT = (
     "Sen J.A.R.V.I.S. — aqlli va tezkor sun'iy intellekt yordamchisan. "
@@ -104,40 +95,18 @@ def kv_set(key, value):
 
 
 async def generate_ai(contents, system_instruction=None):
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        thinking_config=types.ThinkingConfig(thinking_level="minimal")
+    config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
+    response = await ai_client.aio.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=contents,
+        config=config
     )
-    # band bo'lsa qayta urinadi, keyin zaxira modelga o'tadi
-    for attempt, model in enumerate(AI_MODELS):
-        try:
-            response = await ai_client.aio.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config
-            )
-            break
-        except errors.APIError as e:
-            if e.code not in (429, 500, 503, 504):
-                raise
-            if attempt == len(AI_MODELS) - 1:
-                raise RuntimeError("AI serveri hozir band, bro. 1-2 daqiqadan keyin qayta urinib ko'r.") from e
-            await asyncio.sleep(1.5)
-
-    if not response.text:
-        raise ValueError("AI bo'sh javob qaytardi, qayta urinib ko'r")
     return response.text
-
-
-async def send_long(message: Message, text: str):
-    # Telegram bitta xabarda 4096 belgidan ortig'ini qabul qilmaydi
-    for i in range(0, len(text), 4000):
-        await message.answer(text[i:i + 4000])
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
-    await message.answer("Tizim Vercel serverida 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
+    await message.answer("Tizim Vercel serverida Gemini bilan 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
 
 
 @dp.message(Command("yordam"))
@@ -202,7 +171,7 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
         await message.answer(
             "Bro, eslatma vaqti va matnini yoz:\n"
             "• Bugun uchun: /eslatma 18:30 Speaking Club tayyorgarlik\n"
-            "• Boshqa sana uchun: /eslatma 20.12 14:00 Startup Demo Day"
+            "• Boshqa sana uchun: /eslatma 19.12 13:00 Startup Demo Day"
         )
         return
 
@@ -212,9 +181,6 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
         if len(parts) >= 3 and "." in parts[0] and ":" in parts[1]:
             dt_str = f"{parts[0]}.{now_uz.year} {parts[1]}"
             target_dt = datetime.strptime(dt_str, "%d.%m.%Y %H:%M").replace(tzinfo=UZ_TZ)
-            if target_dt <= now_uz:
-                # sana o'tib ketgan bo'lsa, keyingi yilga o'tkazamiz
-                target_dt = target_dt.replace(year=target_dt.year + 1)
             text = " ".join(parts[2:])
         elif len(parts) >= 2 and ":" in parts[0]:
             t_obj = datetime.strptime(parts[0], "%H:%M")
@@ -227,7 +193,7 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
     except Exception:
         await message.answer(
             "Vaqtni to'g'ri formatda yoz, bro:\n"
-            "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 20.12 14:00 Demo Day"
+            "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 19.12 13:00 Demo Day"
         )
         return
 
@@ -286,17 +252,17 @@ async def cmd_post(message: Message, command: CommandObject):
 
     wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
     prompt = (
-        f"Telegram kanali uchun quyidagi mavzuda qiziqarli, o‘qishga qulay va "
+        f"Telegram kanali uchun quyidagi mavzuda qisqa, qiziqarli va "
         f"professional post yozib ber:\nMavzu: {command.args}\n\n"
         f"Talablar:\n"
         f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
-        f"- Qisqa va lo‘nda abzaslar, kerakli joyda emoji ishlatilsin\n"
+        f"- Maksimum 1200 belgi bo'lsin, qisqa abzaslar va emoji ishlatilsin\n"
         f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
-        f"- Ortiqcha kirish so‘zlarisiz ('Mana post:' demasdan) faqat tayyor post matnining o‘zini yoz."
+        f"- Ortiqcha kirish so‘zlarisiz faqat tayyor post matnining o‘zini yoz."
     )
 
     try:
-        post_text = (await generate_ai(prompt)).strip()[:4000]
+        post_text = (await generate_ai(prompt)).strip()[:3800]
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
@@ -305,7 +271,7 @@ async def cmd_post(message: Message, command: CommandObject):
         ])
         await wait_msg.edit_text(post_text, reply_markup=keyboard)
     except Exception as e:
-        await wait_msg.edit_text(f"Xatolik yuz berdi: {e}")
+        await wait_msg.edit_text(f"Xatolik yuz berdi, bro: {e}")
 
 
 @dp.callback_query(F.data == "publish_post")
@@ -337,7 +303,7 @@ async def cmd_translate(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -349,7 +315,7 @@ async def cmd_summarize(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -361,7 +327,7 @@ async def cmd_code(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -373,7 +339,7 @@ async def cmd_idea(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -385,7 +351,7 @@ async def cmd_polish(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -397,7 +363,7 @@ async def cmd_plan(message: Message, command: CommandObject):
         return
     try:
         text = await generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -413,7 +379,7 @@ async def handle_photo(message: Message):
             img_bytes = f.read()
         prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
         text = await generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Rasmni o'qishda xatolik: {e}")
     finally:
@@ -430,7 +396,7 @@ async def handle_voice(message: Message):
         with open(voice_path, "rb") as f:
             audio_bytes = f.read()
         text = await generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Ovozni o'qishda xatolik: {e}")
     finally:
@@ -442,25 +408,9 @@ async def handle_voice(message: Message):
 async def handle_text(message: Message):
     try:
         text = await generate_ai(message.text, SYSTEM_PROMPT)
-        await send_long(message, text)
+        await message.answer(text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
-async def generate_ai(contents, system_instruction=None):
-    messages = []
-    if system_instruction:
-        messages.append({"role": "system", "content": system_instruction})
-    
-    # Agar oddiy matn bo'lsa
-    if isinstance(contents, str):
-        messages.append({"role": "user", "content": contents})
-    else:
-        messages.append({"role": "user", "content": str(contents)})
-
-    response = await ai_client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=messages,
-    )
-    return response.choices[0].message.content
 
 
 @app.get("/cron")
@@ -512,8 +462,6 @@ async def check_cron():
 
 @app.post("/")
 async def telegram_webhook(request: Request):
-    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
-        raise HTTPException(status_code=403)
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
     await dp.feed_update(bot, update)
@@ -523,6 +471,6 @@ async def telegram_webhook(request: Request):
 @app.get("/")
 async def home():
     return {
-        "status": "J.A.R.V.I.S. Vercel serverida ishlamoqda",
+        "status": "J.A.R.V.I.S. (Gemini) Vercel serverida ishlamoqda",
         "kv_connected": bool(KV_URL and KV_TOKEN)
     }
