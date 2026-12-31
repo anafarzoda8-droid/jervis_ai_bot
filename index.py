@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import tempfile
 import requests
@@ -94,7 +95,34 @@ def kv_set(key, value):
         return False
 
 
+REMINDER_RE = re.compile(
+    r"^(?:(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\.?\s+)?(\d{1,2}):(\d{2})\s+(.+)$",
+    re.DOTALL
+)
+DATED_REMINDER_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{4})?\.?\s+\d{1,2}:\d{2}\s+\S")
+
+
+def parse_reminder(raw, now):
+    """'18:30 matn', '23.12 13:00 matn', '23.12. 13:00 matn' yoki '23.12.2026 13:00 matn'."""
+    m = REMINDER_RE.match(raw.strip())
+    if not m:
+        raise ValueError("Format xato")
+    day, month, year, hour, minute, text = m.groups()
+    if day is None:
+        target = now.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+    else:
+        target = datetime(int(year or now.year), int(month), int(day), int(hour), int(minute), tzinfo=now.tzinfo)
+        # Yil yozilmagan va sana o'tib ketgan bo'lsa, keyingi yil nazarda tutiladi
+        if year is None and target <= now:
+            target = target.replace(year=now.year + 1)
+    return target, text.strip()
+
+
 async def generate_ai(contents, system_instruction=None):
+    if ai_client is None:
+        raise RuntimeError("GEMINI_API_KEY topilmadi. Uni Vercel Environment Variables ga qo'shib, qayta deploy qil.")
     config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
     response = await ai_client.aio.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -175,22 +203,13 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
         )
         return
 
-    now_uz = datetime.now(UZ_TZ)
-    parts = command.args.strip().split()
+    await save_reminder(message, command.args)
+
+
+async def save_reminder(message: Message, raw: str):
     try:
-        if len(parts) >= 3 and "." in parts[0] and ":" in parts[1]:
-            dt_str = f"{parts[0]}.{now_uz.year} {parts[1]}"
-            target_dt = datetime.strptime(dt_str, "%d.%m.%Y %H:%M").replace(tzinfo=UZ_TZ)
-            text = " ".join(parts[2:])
-        elif len(parts) >= 2 and ":" in parts[0]:
-            t_obj = datetime.strptime(parts[0], "%H:%M")
-            target_dt = now_uz.replace(hour=t_obj.hour, minute=t_obj.minute, second=0, microsecond=0)
-            if target_dt <= now_uz:
-                target_dt += timedelta(days=1)
-            text = " ".join(parts[1:])
-        else:
-            raise ValueError("Format xato")
-    except Exception:
+        target_dt, text = parse_reminder(raw, datetime.now(UZ_TZ))
+    except ValueError:
         await message.answer(
             "Vaqtni to'g'ri formatda yoz, bro:\n"
             "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 19.12 13:00 Demo Day"
@@ -406,6 +425,10 @@ async def handle_voice(message: Message):
 
 @dp.message(F.text)
 async def handle_text(message: Message):
+    # "/eslatma" yozilmasa ham "23.12 13:00 matn" eslatma deb olinadi
+    if message.from_user.id == ADMIN_ID and DATED_REMINDER_RE.match(message.text.strip()):
+        await save_reminder(message, message.text)
+        return
     try:
         text = await generate_ai(message.text, SYSTEM_PROMPT)
         await message.answer(text)
