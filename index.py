@@ -31,6 +31,11 @@ CRON_SECRET = os.environ.get("CRON_SECRET", "")
 # Telegram har so'rovda qaytaradigan kalit. Bot tokenidan olinadi, alohida sozlash shart emas
 WEBHOOK_SECRET = hmac.new(BOT_TOKEN.encode(), b"jarvis-webhook", hashlib.sha256).hexdigest()
 
+# Suhbat xotirasi: oxirgi nechta savol-javob va necha soniya saqlanadi
+HISTORY_TURNS = 10
+HISTORY_TTL = 7 * 24 * 3600
+HISTORY_MAX_CHARS = 4000
+
 UZ_TZ = timezone(timedelta(hours=5))
 
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
@@ -59,6 +64,7 @@ HELP_TEXT = (
     "• /goya [mavzu] — Startap va loyihalar uchun g'oyalar generatsiyasi\n"
     "• /tahlil [matn] — Matnni tahrirlash va professional ko'rinishga keltirish\n"
     "• /reja [maqsad] — Bosqichma-bosqich harakatlar rejasini tuzish\n"
+    "• /tozala — Suhbat xotirasini tozalash\n"
     "• /yordam — Buyruqlar ro'yxatini ko'rish"
 )
 
@@ -90,14 +96,14 @@ def kv_get(key, default):
         return default
 
 
-def kv_set(key, value):
+def kv_set(key, value, ttl=None):
     if not KV_URL or not KV_TOKEN:
         return False
     try:
         r = requests.post(
             f"{KV_URL}",
             headers={"Authorization": f"Bearer {KV_TOKEN}"},
-            json=["SET", key, json.dumps(value)],
+            json=["SET", key, json.dumps(value)] + (["EX", ttl] if ttl else []),
             timeout=4
         )
         return r.status_code == 200
@@ -213,6 +219,29 @@ async def generate_ai(contents, system_instruction=None):
     return response.text
 
 
+def history_key(message: Message):
+    return f"jarvis_chat_{message.chat.id}_{message.from_user.id}"
+
+
+async def chat_ai(message: Message, parts, user_text):
+    """Oldingi suhbatni hisobga olib javob beradi. Xotirada rasm yoki ovoz o'rniga user_text saqlanadi."""
+    key = history_key(message)
+    history = kv_get(key, [])
+    contents = [
+        types.Content(role=h["role"], parts=[types.Part.from_text(text=h["text"])])
+        for h in history
+    ]
+    contents.append(types.Content(role="user", parts=parts))
+    text = await generate_ai(contents, SYSTEM_PROMPT)
+    await answer_long(message, text)
+    if text and text.strip():
+        history += [
+            {"role": "user", "text": user_text[:HISTORY_MAX_CHARS]},
+            {"role": "model", "text": text[:HISTORY_MAX_CHARS]}
+        ]
+        kv_set(key, history[-2 * HISTORY_TURNS:], HISTORY_TTL)
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer("Tizim Vercel serverida Gemini bilan 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
@@ -221,6 +250,14 @@ async def cmd_start(message: Message):
 @dp.message(Command("yordam"))
 async def cmd_help(message: Message):
     await message.answer(HELP_TEXT)
+
+
+@dp.message(Command("tozala"))
+async def cmd_clear_history(message: Message):
+    if kv_set(history_key(message), [], HISTORY_TTL):
+        await message.answer("🧹 Suhbat xotirasi tozalandi, bro. Yangidan boshlaymiz!")
+    else:
+        await message.answer("❌ Xotirani tozalab bo'lmadi, bro. Birozdan keyin qayta urinib ko'r.")
 
 
 @dp.message(Command("jadval_qosh"))
@@ -482,8 +519,11 @@ async def handle_photo(message: Message):
         with open(photo_path, "rb") as f:
             img_bytes = f.read()
         prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
-        text = await generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
-        await answer_long(message, text)
+        await chat_ai(
+            message,
+            [types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), types.Part.from_text(text=prompt)],
+            f"[Rasm yuborildi] {prompt}"
+        )
     except Exception as e:
         await message.answer(f"Rasmni o'qishda xatolik: {e}")
     finally:
@@ -499,8 +539,14 @@ async def handle_voice(message: Message):
         await bot.download_file(file.file_path, voice_path)
         with open(voice_path, "rb") as f:
             audio_bytes = f.read()
-        text = await generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
-        await answer_long(message, text)
+        await chat_ai(
+            message,
+            [
+                types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+                types.Part.from_text(text="Ushbu ovozli xabarni tingla va o'zbek tilida javob ber.")
+            ],
+            "[Ovozli xabar yuborildi]"
+        )
     except Exception as e:
         await message.answer(f"Ovozni o'qishda xatolik: {e}")
     finally:
@@ -515,8 +561,7 @@ async def handle_text(message: Message):
         await save_reminder(message, message.text)
         return
     try:
-        text = await generate_ai(message.text, SYSTEM_PROMPT)
-        await answer_long(message, text)
+        await chat_ai(message, [types.Part.from_text(text=message.text)], message.text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
