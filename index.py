@@ -13,7 +13,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.flags import get_flag
 from aiogram.filters import CommandStart, Command, CommandObject, ExceptionTypeFilter
 from aiogram.types import (
-    BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+    BotCommand, BotCommandScopeChat, BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 )
 from google import genai
 from google.genai import types
@@ -69,11 +69,16 @@ ADMIN_COMMANDS = [
     ("xotira_ochir", "Doimiy xotiradan o'chirish"),
     ("jadval", "Dars jadvali"),
     ("jadval_qosh", "Dars jadvalini saqlash"),
+    ("jadval_ochir", "Jadvaldan kunni o'chirish"),
+    ("dars_eslatma", "Darsdan necha daqiqa oldin eslatish"),
     ("qidir", "Internetdan qidirish"),
     ("post", "Kanalga AI post"),
+    ("post_matn", "Tayyor matnni kanalga joylash"),
     ("post_reja", "Postni rejalashtirish"),
     ("postlar", "Rejadagi postlar"),
-    ("post_ochir", "Rejadagi postni bekor qilish")
+    ("post_ochir", "Rejadagi postni bekor qilish"),
+    ("zaxira", "Ma'lumotlar zaxirasini olish"),
+    ("tiklash", "Zaxiradan tiklash")
 ]
 PUBLIC_COMMANDS = [
     ("tarjima", "Matnni tarjima qilish"),
@@ -102,7 +107,9 @@ def help_text(is_admin):
             "• Yo'q, 6 da qil\n"
             "• Vazifalarimga taqdimotni qo'sh\n"
             "• Tushlikka 35 ming ketdi\n"
-            "• Eslab qol: startapim nomi Pokla AI"
+            "• Eslab qol: startapim nomi Pokla AI\n"
+            "• Kanalga MVP haqida post tayyorla, ertaga 19:00 da chiqsin\n"
+            "• Dars jadvali rasmini yubor, o'zim saqlayman"
         )
     lines.append("\n📎 Rasm, ovozli xabar, PDF va matnli fayl ham yuborishing mumkin.")
     return "\n".join(lines)
@@ -523,6 +530,226 @@ def load_posts():
     return sorted(with_ids(kv_load("jarvis_posts", [])), key=lambda p: p["time"])
 
 
+# ---------- Dars jadvali ----------
+
+LESSON_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*(?:[-–—]\s*\d{1,2}[:.]\d{2})?\s*[-–—:]?\s*(.*)$", re.DOTALL)
+DEFAULT_LESSON_ALERT = 15
+
+
+def parse_lessons(raw):
+    """'09:00 - IT, 11:00-12:20 - Matematika' -> [(540, '09:00', 'IT'), ...]. Vaqtsiz qismlar tashlab ketiladi."""
+    lessons = []
+    for part in re.split(r"[,;\n]", raw or ""):
+        m = LESSON_RE.match(part)
+        if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+            hour, minute = int(m.group(1)), int(m.group(2))
+            lessons.append((hour * 60 + minute, f"{hour:02d}:{minute:02d}", m.group(3).strip() or "Dars"))
+    return lessons
+
+
+def build_schedule(days):
+    """AI ajratgan kunlarni tekshirib, {kun: '09:00 - IT, ...'} ko'rinishiga keltiradi. Bo'sh kun '' bo'ladi."""
+    result = {}
+    for item in days or []:
+        day = str(item.get("day") or "").strip().capitalize()
+        if day not in DAYS_UZ.values():
+            raise ValueError(f"Kun nomi noto'g'ri: {day}")
+        lessons = []
+        for lesson in item.get("lessons") or []:
+            start = datetime.strptime(str(lesson.get("time")).strip(), "%H:%M").strftime("%H:%M")
+            name = " ".join(re.sub(r"[,;\n]", " ", str(lesson.get("name") or "Dars")).split())
+            lessons.append(f"{start} - {name}")
+        old = [x for x in result.get(day, "").split(", ") if x]
+        result[day] = ", ".join(sorted(set(old + lessons)))
+    if not result:
+        raise ValueError("Jadval bo'sh")
+    return result
+
+
+def schedule_lines(schedule):
+    lines = []
+    for day in DAYS_UZ.values():
+        if day in schedule:
+            lines.append(f"📌 {day}:")
+            lines += [f"   {x.strip()}" for x in schedule[day].split(",") if x.strip()] or ["   dars yo'q"]
+    return "\n".join(lines)
+
+
+async def send_schedule_draft(message: Message, days):
+    draft_id = new_id()
+    kv_save(f"jarvis_draft_{draft_id}", {"schedule": days}, DRAFT_TTL)
+    text = ("📚 Jadvalni shunday tushundim, bro. Tekshirib ol:\n\n" + schedule_lines(days)
+            + "\n\nSaqlasang, shu kunlar yangilanadi, qolgan kunlar o'zgarmaydi.")
+    parts = split_text(text)
+    for part in parts[:-1]:
+        await message.answer(part)
+    await message.answer(parts[-1], reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Saqlash", callback_data=f"sched:{draft_id}"),
+        InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_draft")
+    ]]))
+
+
+# ---------- Kanal postlari ----------
+
+DRAFT_TTL = 2 * 24 * 3600
+CAPTION_LIMIT = 1024
+
+
+def post_limit(photo):
+    return CAPTION_LIMIT if photo else 4096
+
+
+async def write_post(topic, photo=None, image=None):
+    prompt = post_prompt(topic, 700 if photo else 1200)
+    text = await generate_ai([image, types.Part.from_text(text="Post shu rasm bilan chiqadi.\n" + prompt)] if image else prompt)
+    parts = split_text(text or "", post_limit(photo))
+    if not parts:
+        raise RuntimeError("AI bo'sh javob qaytardi")
+    return parts[0]
+
+
+def draft_keyboard(draft_id, draft):
+    rows = []
+    if draft.get("time"):
+        rows.append([InlineKeyboardButton(text=f"🗓 {parse_dt(draft['time']):%d.%m %H:%M} da joylash", callback_data=f"plan:{draft_id}")])
+    rows.append([InlineKeyboardButton(text="✅ Hozir kanalga joylash", callback_data=f"pub:{draft_id}")])
+    last = [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_draft")]
+    if draft.get("topic"):
+        last.insert(0, InlineKeyboardButton(text="🔄 Qayta yozish", callback_data=f"redo:{draft_id}"))
+    return InlineKeyboardMarkup(inline_keyboard=rows + [last])
+
+
+async def send_post_draft(message: Message, text, topic=None, photo=None, target=None):
+    draft = {"text": text, "topic": topic, "photo": photo}
+    if target:
+        draft["time"] = target.strftime("%Y-%m-%d %H:%M")
+    draft_id = new_id()
+    kv_save(f"jarvis_draft_{draft_id}", draft, DRAFT_TTL)
+    if photo:
+        await message.answer_photo(photo, caption=text, reply_markup=draft_keyboard(draft_id, draft))
+    else:
+        await message.answer(text, reply_markup=draft_keyboard(draft_id, draft))
+
+
+async def publish_post(post):
+    if not CHANNEL_ID:
+        raise RuntimeError("Vercel'da CHANNEL_ID o'rnatilmagan")
+    if post.get("photo"):
+        await bot.send_photo(chat_id=CHANNEL_ID, photo=post["photo"], caption=post["text"])
+    else:
+        await bot.send_message(chat_id=CHANNEL_ID, text=post["text"])
+
+
+async def close_draft(message: Message, note, keep_text=True):
+    """Tugmalarni olib tashlab, natijani yozadi. Sig'masa, natijani alohida xabar qiladi."""
+    old = (message.caption if message.photo else message.text) or ""
+    text = f"{old}\n\n{note}" if keep_text and old else note
+    if len(split_text(text, post_limit(message.photo))) > 1:
+        await message.edit_reply_markup(reply_markup=None)
+        await message.answer(note)
+    elif message.photo:
+        await message.edit_caption(caption=text)
+    else:
+        await message.edit_text(text)
+
+
+async def download_photo(file_id):
+    file = await bot.get_file(file_id)
+    data = (await bot.download_file(file.file_path)).read()
+    return types.Part.from_bytes(data=data, mime_type="image/jpeg")
+
+
+# ---------- Zaxira nusxa ----------
+
+BACKUP_LISTS = {
+    "jarvis_reminders": ("eslatma", ("time", "text")),
+    "jarvis_tasks": ("vazifa", ("text",)),
+    "jarvis_facts": ("doimiy xotira", ("text",)),
+    "jarvis_posts": ("rejadagi post", ("time", "text"))
+}
+EXPENSE_KEY_RE = re.compile(r"^jarvis_expenses_\d{4}-(?:0[1-9]|1[0-2])$")
+BACKUP_MONTHS = 36
+
+
+def kv_mget(keys):
+    try:
+        r = requests.post(KV_URL, headers={"Authorization": f"Bearer {KV_TOKEN}"}, json=["MGET", *keys], timeout=8)
+        r.raise_for_status()
+        values = r.json()["result"]
+        return {k: json.loads(v) for k, v in zip(keys, values, strict=True) if v is not None}
+    except Exception:
+        raise KVError("❌ Baza javob bermadi, bro. Birozdan keyin qayta urinib ko'r.")
+
+
+def backup_keys(now):
+    months = []
+    year, month = now.year, now.month
+    for _ in range(BACKUP_MONTHS):
+        months.append(f"jarvis_expenses_{year:04d}-{month:02d}")
+        year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+    return [*BACKUP_LISTS, "jarvis_schedule", "jarvis_lesson_alert", *months]
+
+
+def backup_summary(data):
+    lines = [f"• {name}: {len(data[key])} ta" for key, (name, _) in BACKUP_LISTS.items() if data.get(key)]
+    if data.get("jarvis_schedule"):
+        lines.append(f"• dars jadvali: {len(data['jarvis_schedule'])} kun")
+    expenses = sum(len(v) for k, v in data.items() if EXPENSE_KEY_RE.match(k))
+    if expenses:
+        lines.append(f"• xarajat: {expenses} ta")
+    return "\n".join(lines) or "• hozircha ma'lumot yo'q"
+
+
+async def send_backup(now, title="💾 Zaxira nusxa"):
+    data = kv_mget(backup_keys(now))
+    body = json.dumps({"jarvis_backup": 1, "created": now.strftime("%Y-%m-%d %H:%M"), "data": data}, ensure_ascii=False, indent=1)
+    await bot.send_document(
+        chat_id=ADMIN_ID,
+        document=BufferedInputFile(body.encode(), filename=f"jarvis-zaxira-{now:%Y-%m-%d-%H%M}.json"),
+        caption=f"{title}, bro:\n{backup_summary(data)}\n\nQaytarish: shu faylga javob qilib /tiklash deb yoz."
+    )
+
+
+def check_backup(raw, now):
+    """Zaxira faylini tekshiradi. O'tib ketgan bir martalik eslatma va postlar tashlab ketiladi."""
+    try:
+        backup = json.loads(raw)
+        if backup["jarvis_backup"] != 1:
+            raise ValueError
+        data = {}
+        for key, value in backup["data"].items():
+            if key in BACKUP_LISTS or EXPENSE_KEY_RE.match(key):
+                fields = BACKUP_LISTS[key][1] if key in BACKUP_LISTS else ("date", "text", "category")
+                for x in value:
+                    if not all(isinstance(x[f], str) for f in fields):
+                        raise ValueError
+                    if "time" in fields:
+                        parse_dt(x["time"])
+                    if "date" in fields and not isinstance(x["amount"], int):
+                        raise ValueError
+                if key == "jarvis_posts":
+                    value = [x for x in value if parse_dt(x["time"]) > now]
+                if key == "jarvis_reminders":
+                    value = [x for x in value if x.get("repeat") in REPEATS or parse_dt(x["time"]) > now]
+                    for x in value:
+                        target = parse_dt(x["time"])
+                        if target <= now:
+                            target = next_time(target, x["repeat"], int(x.get("day") or target.day), now)
+                            x["time"] = target.strftime("%Y-%m-%d %H:%M")
+                            x["before_sent"] = passed_before(x.get("before", []), target, now)
+            elif key == "jarvis_schedule":
+                if not all(d in DAYS_UZ.values() and isinstance(v, str) for d, v in value.items()):
+                    raise ValueError
+            elif key == "jarvis_lesson_alert":
+                value = int(value)
+            else:
+                continue
+            data[key] = value
+        return data
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Bu Jarvis zaxira fayli emas yoki buzilgan, bro.")
+
+
 # ---------- Ob-havo va valyuta ----------
 
 WEATHER_LAT = os.environ.get("WEATHER_LAT") or "41.31"
@@ -581,6 +808,26 @@ def make_tool(name, description, props, required):
     ))
 
 
+SCHEDULE_FUNCTION = types.FunctionDeclaration(
+    name="set_schedule",
+    description="Matn, rasm yoki fayldagi haftalik dars jadvalini saqlash uchun tayyorlaydi. Foydalanuvchi tugma bilan tasdiqlaydi.",
+    parameters=types.Schema(type=types.Type.OBJECT, required=["days"], properties={"days": types.Schema(
+        type=types.Type.ARRAY,
+        description="Faqat jadvalda ko'ringan yoki o'zgaradigan kunlar, har birining to'liq darslari bilan",
+        items=types.Schema(type=types.Type.OBJECT, required=["day", "lessons"], properties={
+            "day": types.Schema(type=types.Type.STRING, enum=list(DAYS_UZ.values())),
+            "lessons": types.Schema(
+                type=types.Type.ARRAY, description="Kun darslari. Kunni bo'shatish uchun bo'sh ro'yxat",
+                items=types.Schema(type=types.Type.OBJECT, required=["time", "name"], properties={
+                    "time": types.Schema(type=types.Type.STRING, description="Boshlanish vaqti, HH:MM"),
+                    "name": types.Schema(type=types.Type.STRING, description="Fan nomi, bor bo'lsa xona, juft yoki toq hafta")
+                })
+            )
+        })
+    )})
+)
+FILE_TOOL = types.Tool(function_declarations=[SCHEDULE_FUNCTION])
+
 WHEN = "Toshkent vaqti bilan, qat'iy YYYY-MM-DD HH:MM formatida"
 BEFORE = "Asosiy vaqtdan necha daqiqa oldin ham ogohlantirish (1 kun = 1440, 1 soat = 60)"
 ACTIONS_TOOL = types.Tool(function_declarations=[
@@ -602,7 +849,12 @@ ACTIONS_TOOL = types.Tool(function_declarations=[
         "text": ("str", "Ma'lumot, to'liq va mustaqil gap ko'rinishida")}, ["text"]),
     make_tool("forget_fact", "Doimiy xotiradagi ma'lumotni o'chiradi.", {"id": ("str", "Ma'lumot id'si")}, ["id"]),
     make_tool("web_search", "Yangilik, narx, natija kabi yangi ma'lumot kerak bo'lganda internetdan qidiradi.", {
-        "query": ("str", "To'liq va mustaqil savol")}, ["query"])
+        "query": ("str", "To'liq va mustaqil savol")}, ["query"]),
+    make_tool("create_post", "Telegram kanali uchun post qoralamasini tayyorlaydi. Foydalanuvchi tugma bilan tasdiqlagandan keyin joylanadi.", {
+        "topic": ("str", "Post mavzusi va talablari, postni bot o'zi yozadi"),
+        "exact_text": ("str", "Foydalanuvchi tayyor matn bergan bo'lsa yoki qoralamani tuzatishni so'rasa, joylanadigan to'liq matn"),
+        "when": ("str", "Keyinroq joylash vaqti. " + WHEN)}, []),
+    SCHEDULE_FUNCTION
 ])
 
 
@@ -614,11 +866,17 @@ def chat_prompt(is_admin, now, use_tools=True):
     if facts:
         text += "\n\nFoydalanuvchi haqida doimiy xotira:\n" + "\n".join(f"- id={f['id']}: {f['text']}" for f in facts)
     if not use_tools:
-        return text + "\n\nBu xabarda eslatma qo'yish kabi amallarni bajara olmaysan, bajardim dema."
+        return text + (
+            "\n\nFaylda dars jadvali bo'lsa va foydalanuvchi uni saqlashni so'rasa yoki hech narsa demasa, set_schedule chaqir. "
+            "Bu xabarda eslatma qo'yish kabi boshqa amallarni bajara olmaysan, bajardim dema."
+        )
     reminders = with_ids([r for r in kv_get("jarvis_reminders", []) if not r.get("sent")])
     if reminders:
         text += "\n\nFaol eslatmalar:\n" + "\n".join(
             f"- id={r['id']}: {r['time']}, {REPEATS.get(r.get('repeat'), 'bir marta')}: {r['text']}" for r in reminders)
+    schedule = kv_get("jarvis_schedule", {})
+    if schedule:
+        text += "\n\nDars jadvali:\n" + "\n".join(f"- {d}: {v}" for d, v in schedule.items())
     tasks = open_tasks(with_ids(kv_get("jarvis_tasks", [])))
     if tasks:
         text += "\n\nOchiq vazifalar:\n" + "\n".join(f"- id={t['id']}: {t['text']}" for t in tasks)
@@ -637,6 +895,11 @@ def chat_prompt(is_admin, now, use_tools=True):
         "- before_minutes ni faqat oldindan ogohlantirishni so'rasa yoki tadbir muhim desa ber (muhim bo'lsa 1440 va 60).\n"
         "- O'chirish, o'zgartirish yoki bajarildi deyishda id'ni yuqoridagi ro'yxatdan ol. Qaysi biri noaniq bo'lsa, so'ra.\n"
         "- add_expense ni faqat pul sarflaganini aytganda, remember_fact ni faqat eslab qolishni so'raganda chaqir.\n"
+        "- Rasm yoki matnda foydalanuvchining dars jadvali bo'lsa yoki jadvalni o'zgartirishni so'rasa, set_schedule chaqir. "
+        "O'qib bo'lmagan darsni taxmin qilma. Bitta darsni o'zgartirsa ham shu kunning barcha darslarini ber.\n"
+        "- create_post ni faqat kanalga post tayyorlash yoki joylashni so'raganda chaqir. O'zi tayyor matn bergan bo'lsa, "
+        "uni o'zgartirmay exact_text ga qo'y. Qoralamani tuzatishni so'rasa, tuzatilgan to'liq matnni exact_text ga qo'y. "
+        "Post tugma bosilgandan keyin chiqadi, joylandi dema.\n"
         "- id'larni foydalanuvchiga ko'rsatma.\n"
         f"- Funksiyani chaqirmasdan amal bajarildi dema va '{ACTION_MARK}' yozuvini o'zing yozma."
     )
@@ -659,8 +922,9 @@ async def search_web(query):
     return text + ("\n\n🔎 Manbalar: " + ", ".join(sources[:4]) if sources else "\n\n⚠️ Manba topilmadi, ma'lumotni tekshirib ol.")
 
 
-async def run_action(name, args, now):
-    """AI so'ragan amalni tekshirib bajaradi: (foydalanuvchiga javob, xotiraga yozuv)."""
+async def run_action(name, args, now, message, image=None):
+    """AI so'ragan amalni tekshirib bajaradi: (foydalanuvchiga javob, xotiraga yozuv).
+    Tugmali qoralamani o'zi yuboradi, unda javob bo'sh bo'ladi."""
     text = str(args.get("text") or "").strip()
 
     def done(reply, note):
@@ -668,6 +932,37 @@ async def run_action(name, args, now):
 
     def fail(reply):
         return reply, reply
+
+    if name == "set_schedule":
+        try:
+            days = build_schedule(args.get("days"))
+        except (ValueError, AttributeError, TypeError):
+            return fail("Jadvalni aniq o'qiy olmadim, bro. Tiniqroq rasm yubor yoki /jadval_qosh bilan yoz.")
+        await send_schedule_draft(message, days)
+        return done("", "jadval qoralamasi ko'rsatildi, hali saqlanmagan — " + json.dumps(days, ensure_ascii=False))
+
+    if name == "create_post":
+        target = None
+        if args.get("when"):
+            try:
+                target = parse_dt(args["when"])
+            except ValueError:
+                return fail("Post vaqtini tushunmadim, bro. Kun va soatini aniqroq yoz.")
+            if target <= now:
+                return fail(f"Bu vaqt o'tib ketgan, bro: {fmt_dt(target)}. Postni qachon joylay?")
+        photo = message.photo[-1].file_id if message.photo else None
+        post_text = str(args.get("exact_text") or "").strip()
+        topic = str(args.get("topic") or "").strip()
+        if post_text:
+            topic = None
+            if len(split_text(post_text, post_limit(photo))) > 1:
+                return fail(f"Matn uzun, bro: {'rasmli ' if photo else ''}post {post_limit(photo)} belgidan oshmasin.")
+        elif topic:
+            post_text = await write_post(topic, photo, image)
+        else:
+            return fail("Post mavzusini yoz, bro. Masalan: kanalga MVP haqida post tayyorla.")
+        await send_post_draft(message, post_text, topic, photo, target)
+        return done("", f"post qoralamasi ko'rsatildi, hali joylanmagan — {post_text}")
 
     if name in ("set_reminder", "update_reminder"):
         reminders = load_reminders() if name == "update_reminder" else []
@@ -763,7 +1058,7 @@ def remember_turn(message: Message, user_text, text):
     kv_set(key, history[-2 * HISTORY_TURNS:], HISTORY_TTL)
 
 
-async def chat_ai(message: Message, parts, user_text, use_tools=True):
+async def chat_ai(message: Message, parts, user_text, use_tools=True, image=None):
     """Oldingi suhbatni hisobga olib javob beradi. Xotirada rasm, ovoz yoki fayl o'rniga user_text saqlanadi."""
     contents = [
         types.Content(role=h["role"], parts=[types.Part.from_text(text=h["text"])])
@@ -772,18 +1067,24 @@ async def chat_ai(message: Message, parts, user_text, use_tools=True):
     contents.append(types.Content(role="user", parts=parts))
     now = datetime.now(UZ_TZ)
     is_admin = message.from_user.id == ADMIN_ID
-    use_tools = use_tools and is_admin
-    response = await generate_response(contents, chat_prompt(is_admin, now, use_tools), [ACTIONS_TOOL] if use_tools else None)
-    calls = (response.function_calls or []) if use_tools else []
+    tool = None
+    if is_admin:
+        # Fayl ichidagi matn boshqa amal bajartira olmasligi uchun unga faqat tasdiqlanadigan jadval ochiq
+        tool = ACTIONS_TOOL if use_tools else FILE_TOOL
+    response = await generate_response(contents, chat_prompt(is_admin, now, use_tools), [tool] if tool else None)
+    allowed = {f.name for f in tool.function_declarations} if tool else set()
+    calls = [c for c in (response.function_calls or []) if c.name in allowed]
     if calls:
         results = []
         for call in calls:
             try:
-                results.append(await run_action(call.name, call.args or {}, now))
+                results.append(await run_action(call.name, call.args or {}, now, message, image))
             except Exception as e:
                 # Bitta amal xato bersa ham, oldin bajarilganlari foydalanuvchiga aytiladi
                 results.append((f"Xatolik yuz berdi: {e}",) * 2)
-        await answer_long(message, "\n\n".join(r[0] for r in results))
+        replies = [r[0] for r in results if r[0]]
+        if replies:
+            await answer_long(message, "\n\n".join(replies))
         text = "\n".join(r[1] for r in results)
     else:
         text = response.text
@@ -828,7 +1129,8 @@ async def cmd_add_schedule(message: Message, command: CommandObject):
     if not command.args or "|" not in command.args:
         await message.answer(
             "Bro, format quyidagicha bo'lishi kerak:\n"
-            "/jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
+            "/jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming\n\n"
+            "Osonroq yo'li: jadval rasmini yubor, o'zim o'qib olaman."
         )
         return
 
@@ -855,7 +1157,7 @@ async def cmd_show_schedule(message: Message):
     if not schedule:
         await message.answer(
             "Hozircha dars jadvali kiritilmagan, bro.\n"
-            "Qo'shish uchun: /jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
+            "Jadval rasmini yubor yoki yoz: /jadval_qosh Dushanba | 09:00 - IT Systems, 11:00 - Programming"
         )
         return
 
@@ -1132,32 +1434,32 @@ async def cmd_today(message: Message):
 POST_PLAN_RE = re.compile(r"^(.+?)\s*\|\s*(.+)$", re.DOTALL)
 
 
+async def make_post_draft(message: Message, topic, target=None):
+    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
+    try:
+        photo = message.photo[-1].file_id if message.photo else None
+        text = await write_post(topic, photo, await download_photo(photo) if photo else None)
+        await send_post_draft(message, text, topic, photo, target)
+        await wait_msg.delete()
+    except Exception as e:
+        await wait_msg.edit_text(f"Xatolik yuz berdi, bro: {e}")
+
+
 @dp.message(Command("post_reja"))
 async def cmd_plan_post(message: Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID:
         return
+    now = datetime.now(UZ_TZ)
     m = POST_PLAN_RE.match((command.args or "").strip())
     try:
-        target, topic = parse_reminder(f"{m.group(1)} {m.group(2)}" if m else "", datetime.now(UZ_TZ))
-        if target <= datetime.now(UZ_TZ):
+        target, topic = parse_reminder(f"{m.group(1)} {m.group(2)}" if m else "", now)
+        if target <= now:
             raise ValueError("O'tib ketgan")
     except ValueError:
         await message.answer("Bro, vaqt va mavzuni | bilan ajratib yoz (vaqt kelajakda bo'lsin):\n"
                              "/post_reja 19:00 | MVP nima\n/post_reja 05.01 19:00 | MVP nima")
         return
-    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
-    try:
-        post_text = ((await generate_ai(post_prompt(topic))) or "").strip()[:3800]
-        if not post_text:
-            raise RuntimeError("AI bo'sh javob qaytardi")
-        draft_id = new_id()
-        kv_save(f"jarvis_draft_{draft_id}", {"time": target.strftime("%Y-%m-%d %H:%M"), "text": post_text}, 172800)
-        await wait_msg.edit_text(post_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"🗓 {target:%d.%m %H:%M} da joylash", callback_data=f"plan:{draft_id}")],
-            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")]
-        ]))
-    except Exception as e:
-        await wait_msg.edit_text(f"Xatolik yuz berdi, bro: {e}")
+    await make_post_draft(message, topic, target)
 
 
 @dp.callback_query(F.data.startswith("plan:"))
@@ -1173,12 +1475,176 @@ async def on_plan_post(callback: CallbackQuery):
         return
     target = parse_dt(draft["time"])
     if target <= datetime.now(UZ_TZ):
-        await callback.answer("Bu vaqt o'tib ketdi, bro. /post_reja bilan yangi vaqt yoz.", show_alert=True)
+        await callback.answer("Bu vaqt o'tib ketdi, bro. Hozir joyla yoki /post_reja bilan yangi vaqt yoz.", show_alert=True)
         return
-    kv_save("jarvis_posts", posts + [{"id": draft_id, **draft}])
+    kv_save("jarvis_posts", posts + [{
+        "id": draft_id, "time": draft["time"], "text": draft["text"], "photo": draft.get("photo")
+    }])
     kv_set(f"jarvis_draft_{draft_id}", None, 60)
-    await callback.message.edit_text(f"{callback.message.text}\n\n🗓 {fmt_dt(target)} da kanalga joylanadi. Ro'yxat: /postlar")
+    await close_draft(callback.message, f"🗓 {fmt_dt(target)} da kanalga joylanadi. Ro'yxat: /postlar")
     await callback.answer("Rejalashtirildi!")
+
+
+@dp.callback_query(F.data.startswith("pub:"))
+async def on_publish_draft(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    key = f"jarvis_draft_{callback.data.split(':')[1]}"
+    draft = kv_load(key, None)
+    if not draft:
+        await callback.answer("Bu post allaqachon joylangan yoki eskirgan, bro.", show_alert=True)
+        return
+    # Tugma ikki marta bosilsa ham kanalga bir marta chiqishi uchun qoralama avval o'chiriladi
+    kv_save(key, None, 60)
+    try:
+        await publish_post(draft)
+    except Exception as e:
+        kv_set(key, draft, DRAFT_TTL)
+        await callback.answer(f"Xatolik: {e}"[:200], show_alert=True)
+        return
+    await close_draft(callback.message, "✅ Kanalga joylandi, bro!")
+    await callback.answer("Kanalga joylandi!")
+
+
+@dp.callback_query(F.data.startswith("redo:"))
+async def on_redo_draft(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    draft_id = callback.data.split(":")[1]
+    draft = kv_load(f"jarvis_draft_{draft_id}", None)
+    if not draft or not draft.get("topic"):
+        await callback.answer("Bu post allaqachon joylangan yoki eskirgan, bro.", show_alert=True)
+        return
+    await callback.answer("Qayta yozyapman, bro...")
+    try:
+        photo = draft.get("photo")
+        topic = f"{draft['topic']}\n(Oldingi variantdan boshqacha yoz. Oldingi variant: {draft['text']})"
+        draft["text"] = await write_post(topic, photo, await download_photo(photo) if photo else None)
+        kv_save(f"jarvis_draft_{draft_id}", draft, DRAFT_TTL)
+        keyboard = draft_keyboard(draft_id, draft)
+        if photo:
+            await callback.message.edit_caption(caption=draft["text"], reply_markup=keyboard)
+        else:
+            await callback.message.edit_text(draft["text"], reply_markup=keyboard)
+    except Exception as e:
+        await callback.message.answer(f"Xatolik yuz berdi, bro: {e}")
+
+
+@dp.callback_query(F.data == "cancel_draft")
+async def on_cancel_draft(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    await close_draft(callback.message, "❌ Bekor qilindi, bro.", keep_text=False)
+    await callback.answer("Bekor qilindi")
+
+
+@dp.callback_query(F.data.startswith("sched:"))
+async def on_save_schedule(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    key = f"jarvis_draft_{callback.data.split(':')[1]}"
+    draft = kv_load(key, None)
+    if not draft:
+        await callback.answer("Bu jadval allaqachon saqlangan yoki eskirgan, bro.", show_alert=True)
+        return
+    schedule = {**kv_load("jarvis_schedule", {}), **draft["schedule"]}
+    kv_save("jarvis_schedule", {d: v for d, v in schedule.items() if v})
+    kv_set(key, None, 60)
+    minutes = kv_get("jarvis_lesson_alert", DEFAULT_LESSON_ALERT)
+    note = f"Har darsdan {minutes} daqiqa oldin eslataman." if minutes else "Dars eslatmasi o'chiq: /dars_eslatma 15"
+    await close_draft(callback.message, f"✅ Jadval saqlandi, bro! {note}")
+    await callback.answer("Saqlandi!")
+
+
+@dp.message(Command("jadval_ochir"))
+async def cmd_delete_schedule(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    day = (command.args or "").strip().capitalize()
+    schedule = kv_load("jarvis_schedule", {})
+    if day not in schedule:
+        await message.answer("Bu kun jadvalda yo'q, bro. Misol: /jadval_ochir Dushanba")
+        return
+    lessons = schedule.pop(day)
+    kv_save("jarvis_schedule", schedule)
+    await message.answer(f"🗑 {day} jadvaldan o'chirildi, bro: {lessons}")
+
+
+@dp.message(Command("dars_eslatma"))
+async def cmd_lesson_alert(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    raw = (command.args or "").strip()
+    if not raw.isdecimal() or int(raw) > 120:
+        now_value = kv_load("jarvis_lesson_alert", DEFAULT_LESSON_ALERT)
+        state = f"darsdan {now_value} daqiqa oldin" if now_value else "o'chiq"
+        await message.answer(f"Dars eslatmasi hozir: {state}.\nO'zgartirish: /dars_eslatma 10 (120 gacha)\nO'chirish: /dars_eslatma 0")
+        return
+    kv_save("jarvis_lesson_alert", int(raw))
+    await message.answer(f"✅ Har darsdan {int(raw)} daqiqa oldin eslataman, bro." if int(raw) else "🔕 Dars eslatmasi o'chirildi, bro.")
+
+
+@dp.message(Command("zaxira"))
+async def cmd_backup(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await send_backup(datetime.now(UZ_TZ))
+
+
+@dp.message(Command("tiklash"))
+async def cmd_restore(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    doc = message.document or (message.reply_to_message.document if message.reply_to_message else None)
+    if not doc:
+        await message.answer("Bro, zaxira fayliga javob qilib /tiklash deb yoz.")
+        return
+    if (doc.file_size or 0) > 5 * 1024 * 1024:
+        await message.answer("Fayl juda katta, bro. Bu zaxira faylga o'xshamaydi.")
+        return
+    file = await bot.get_file(doc.file_id)
+    raw = (await bot.download_file(file.file_path)).read()
+    try:
+        data = check_backup(raw, datetime.now(UZ_TZ))
+    except ValueError as e:
+        await message.answer(str(e))
+        return
+    draft_id = new_id()
+    kv_save(f"jarvis_draft_{draft_id}", {"file_id": doc.file_id}, 3600)
+    await message.answer(
+        f"♻️ Faylda shular bor:\n{backup_summary(data)}\n\n"
+        "Tiklasang, shu bo'limlardagi hozirgi ma'lumot fayldagisi bilan almashadi. "
+        "Oldin hozirgi holatning zaxirasini yuboraman.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="♻️ Tiklash", callback_data=f"restore:{draft_id}"),
+            InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_draft")
+        ]])
+    )
+
+
+@dp.callback_query(F.data.startswith("restore:"))
+async def on_restore(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    key = f"jarvis_draft_{callback.data.split(':')[1]}"
+    draft = kv_load(key, None)
+    if not draft:
+        await callback.answer("Bu tugma ishlatilgan yoki eskirgan, bro. /tiklash ni qayta yoz.", show_alert=True)
+        return
+    now = datetime.now(UZ_TZ)
+    file = await bot.get_file(draft["file_id"])
+    data = check_backup((await bot.download_file(file.file_path)).read(), now)
+    await send_backup(now, "💾 Tiklashdan oldingi holat")
+    for k, v in data.items():
+        kv_save(k, v)
+    kv_set(key, None, 60)
+    await close_draft(callback.message, "✅ Ma'lumotlar tiklandi, bro!")
+    await callback.answer("Tiklandi!")
 
 
 @dp.message(Command("postlar"))
@@ -1189,7 +1655,7 @@ async def cmd_list_posts(message: Message):
     if not posts:
         await message.answer("Rejalashtirilgan post yo'q, bro. Misol: /post_reja 19:00 | MVP nima")
         return
-    lines = [f"{n}. [{p['time']}] {p['text'].splitlines()[0][:80]}" for n, p in enumerate(posts, 1)]
+    lines = [f"{n}. [{p['time']}] {'🖼 ' if p.get('photo') else ''}{p['text'].splitlines()[0][:80]}" for n, p in enumerate(posts, 1)]
     await answer_long(message, "🗓 REJADAGI POSTLAR:\n\n" + "\n".join(lines) + "\n\nBekor qilish: /post_ochir 1")
 
 
@@ -1207,13 +1673,13 @@ async def cmd_delete_post(message: Message, command: CommandObject):
     await message.answer(f"🗑 Post bekor qilindi: {post['text'].splitlines()[0][:80]}")
 
 
-def post_prompt(topic):
+def post_prompt(topic, max_chars=1200):
     return (
         f"Telegram kanali uchun quyidagi mavzuda qisqa, qiziqarli va "
         f"professional post yozib ber:\nMavzu: {topic}\n\n"
         f"Talablar:\n"
         f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
-        f"- Maksimum 1200 belgi bo'lsin, qisqa abzaslar va emoji ishlatilsin\n"
+        f"- Maksimum {max_chars} belgi bo'lsin, qisqa abzaslar va emoji ishlatilsin\n"
         f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
         f"- Ortiqcha kirish so‘zlarisiz faqat tayyor post matnining o‘zini yoz."
     )
@@ -1226,21 +1692,26 @@ async def cmd_post(message: Message, command: CommandObject):
         return
 
     if not command.args:
-        await message.answer("Bro, post mavzusini yoz.\nMisol: /post Startaplarda MVP nima uchun muhim?")
+        await message.answer("Bro, post mavzusini yoz.\nMisol: /post Startaplarda MVP nima uchun muhim?\n"
+                             "Rasmli post: rasm yuborib, izohiga shu buyruqni yoz.\nO'z matning tayyor bo'lsa: /post_matn")
         return
+    await make_post_draft(message, command.args)
 
-    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
-    try:
-        post_text = (await generate_ai(post_prompt(command.args))).strip()[:3800]
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
-                InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")
-            ]
-        ])
-        await wait_msg.edit_text(post_text, reply_markup=keyboard)
-    except Exception as e:
-        await wait_msg.edit_text(f"Xatolik yuz berdi, bro: {e}")
+
+@dp.message(Command("post_matn"))
+async def cmd_post_text(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    text = (command.args or "").strip()
+    photo = message.photo[-1].file_id if message.photo else None
+    if not text:
+        await message.answer("Bro, tayyor matnni yoz, o'zgartirmay joylayman.\nMisol: /post_matn Ertaga jonli efir, 19:00 da!\n"
+                             "Rasm bilan: rasm izohiga shu buyruqni yoz.")
+        return
+    if len(split_text(text, post_limit(photo))) > 1:
+        await message.answer(f"Matn uzun, bro: {'rasmli ' if photo else ''}post {post_limit(photo)} belgidan oshmasin.")
+        return
+    await send_post_draft(message, text, photo=photo)
 
 
 @dp.callback_query(F.data == "publish_post")
@@ -1356,7 +1827,8 @@ async def handle_photo(message: Message):
         await chat_ai(
             message,
             [types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), types.Part.from_text(text=prompt)],
-            f"[Rasm yuborildi] {prompt}"
+            f"[Rasm yuborildi] {prompt}",
+            image=types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
         )
     except Exception as e:
         await message.answer(f"Rasmni o'qishda xatolik: {e}")
@@ -1388,7 +1860,6 @@ async def handle_document(message: Message):
         else:
             part = types.Part.from_text(text=f"Fayl: {name}\n\n" + data.decode("utf-8", errors="replace")[:200000])
         prompt = message.caption or "Ushbu faylning asosiy mazmunini o'zbek tilida qisqa va aniq tushuntirib ber."
-        # Fayl ichidagi matn botga amal bajartira olmasligi uchun amallar o'chiq
         await chat_ai(message, [part, types.Part.from_text(text=prompt)], f"[Fayl yuborildi: {name}] {prompt}", use_tools=False)
     except Exception as e:
         await message.answer(f"Faylni o'qishda xatolik: {e}")
@@ -1439,7 +1910,7 @@ async def check_cron(request: Request, key: str = ""):
     now_uz = datetime.now(UZ_TZ)
     sent_count = 0
     errors = 0
-    for job in (send_due_reminders, publish_due_posts, send_daily_messages):
+    for job in (send_due_reminders, send_lesson_alerts, publish_due_posts, send_daily_messages, send_weekly_backup):
         try:
             sent_count += await job(now_uz)
         except Exception as e:
@@ -1497,6 +1968,40 @@ async def send_due_reminders(now):
     return sent
 
 
+async def send_lesson_alerts(now):
+    lessons = parse_lessons(kv_load("jarvis_schedule", {}).get(DAYS_UZ[now.weekday()]))
+    minute_now = now.hour * 60 + now.minute
+    # Kerak bo'lmaganda bazaga ortiqcha so'rov ketmasligi uchun avval yaqin dars bor-yo'qligi qaraladi
+    if not any(0 < start - minute_now <= 120 for start, _, _ in lessons):
+        return 0
+    minutes = kv_load("jarvis_lesson_alert", DEFAULT_LESSON_ALERT)
+    due = [x for x in lessons if 0 < x[0] - minute_now <= minutes]
+    if not due:
+        return 0
+    key = f"jarvis_lessons_sent_{now:%Y-%m-%d}"
+    done = kv_load(key, [])
+    sent = 0
+    for start, clock, name in due:
+        mark = f"{clock} {name}"
+        if mark in done:
+            continue
+        await bot.send_message(chat_id=ADMIN_ID, text=f"📚 {start - minute_now} daqiqadan keyin dars, bro!\n\n📌 {clock} — {name}")
+        done.append(mark)
+        kv_save(key, done, 172800)
+        sent += 1
+    return sent
+
+
+async def send_weekly_backup(now):
+    """Har yakshanba 20:00 dan keyin zaxira nusxani adminga yuboradi."""
+    today = now.strftime("%Y-%m-%d")
+    if now.weekday() != 6 or now.hour != 20 or kv_load("jarvis_last_backup_date", "") == today:
+        return 0
+    await send_backup(now, "💾 Haftalik zaxira nusxa")
+    kv_save("jarvis_last_backup_date", today)
+    return 1
+
+
 async def publish_due_posts(now):
     posts = load_posts()
     due = [p for p in posts if parse_dt(p["time"]) <= now]
@@ -1507,7 +2012,7 @@ async def publish_due_posts(now):
     sent = 0
     for p in due:
         try:
-            await bot.send_message(chat_id=CHANNEL_ID, text=p["text"])
+            await publish_post(p)
             note = f"✅ Rejadagi post kanalga joylandi: {p['text'].splitlines()[0][:80]}"
             sent += 1
         except Exception as e:
