@@ -1,11 +1,14 @@
 import os
 import re
+import hmac
 import json
+import hashlib
 import tempfile
 import requests
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from aiogram import Bot, Dispatcher, F
+from aiogram.dispatcher.flags import get_flag
 from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from google import genai
@@ -20,6 +23,13 @@ CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
 
 KV_URL = os.environ.get("KV_REST_API_URL", "")
 KV_TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
+
+# Begonalar uchun kunlik AI so'rovlar soni (0 bo'lsa, AI faqat adminga ochiq)
+DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 10)
+# O'rnatilsa, /cron faqat shu kalit bilan ishlaydi: /cron?key=... yoki "Authorization: Bearer ..."
+CRON_SECRET = os.environ.get("CRON_SECRET", "")
+# Telegram har so'rovda qaytaradigan kalit. Bot tokenidan olinadi, alohida sozlash shart emas
+WEBHOOK_SECRET = hmac.new(BOT_TOKEN.encode(), b"jarvis-webhook", hashlib.sha256).hexdigest()
 
 UZ_TZ = timezone(timedelta(hours=5))
 
@@ -93,6 +103,77 @@ def kv_set(key, value):
         return r.status_code == 200
     except Exception:
         return False
+
+
+def kv_incr(key, ttl):
+    """Hisoblagichni bittaga oshiradi. Baza ishlamasa None qaytaradi."""
+    if not KV_URL or not KV_TOKEN:
+        return None
+    try:
+        r = requests.post(
+            f"{KV_URL}/multi-exec",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            json=[["INCR", key], ["EXPIRE", key, ttl]],
+            timeout=4
+        )
+        r.raise_for_status()
+        return int(r.json()[0]["result"])
+    except Exception:
+        return None
+
+
+def same_secret(given, expected):
+    return hmac.compare_digest((given or "").encode(), expected.encode())
+
+
+@dp.message.middleware()
+async def limit_ai_usage(handler, event: Message, data):
+    """Admin bo'lmaganlarning AI so'rovlarini kuniga DAILY_LIMIT tagacha cheklaydi."""
+    command = data.get("command")
+    uses_ai = get_flag(data, "ai") and (command is None or command.args)
+    if not uses_ai or (event.from_user and event.from_user.id == ADMIN_ID):
+        return await handler(event, data)
+    if DAILY_LIMIT <= 0 or not event.from_user:
+        await event.answer("Bu bot shaxsiy, AI faqat egasiga ochiq.")
+        return
+    today = datetime.now(UZ_TZ).strftime("%Y-%m-%d")
+    used = kv_incr(f"jarvis_ai_{event.from_user.id}_{today}", 172800)
+    if used is None:
+        await event.answer("AI hozircha vaqtincha ishlamayapti, keyinroq urinib ko'r.")
+        return
+    if used > DAILY_LIMIT:
+        await event.answer(f"Bugungi limit tugadi ({DAILY_LIMIT} ta so'rov). Ertaga yana yozishing mumkin.")
+        return
+    return await handler(event, data)
+
+
+def split_text(text, limit=4096):
+    """Matnni Telegram limitiga (UTF-16 birliklarida) mos bo'laklarga, iloji bo'lsa qator oxiridan bo'ladi."""
+    parts = []
+    text = text.strip()
+    while text:
+        size = end = 0
+        for ch in text:
+            size += 2 if ord(ch) > 0xFFFF else 1
+            if size > limit:
+                break
+            end += 1
+        if end < len(text):
+            for sep in ("\n", " "):
+                pos = text.rfind(sep, 0, end + 1)
+                if pos > end // 2:
+                    end = pos
+                    break
+        if text[:end].strip():
+            parts.append(text[:end].rstrip())
+        # Kod surilib ketmasligi uchun faqat bo'lingan joydagi bitta belgi olib tashlanadi
+        text = text[end + 1:] if text[end:end + 1] in ("\n", " ") else text[end:]
+    return parts
+
+
+async def answer_long(message: Message, text):
+    for part in split_text(text or "") or ["AI bo'sh javob qaytardi, bro. Savolni boshqacharoq yozib ko'r."]:
+        await message.answer(part)
 
 
 REMINDER_RE = re.compile(
@@ -170,6 +251,8 @@ async def cmd_add_schedule(message: Message, command: CommandObject):
 
 @dp.message(Command("jadval"))
 async def cmd_show_schedule(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
     schedule = kv_get("jarvis_schedule", {})
     if not schedule:
         await message.answer(
@@ -231,6 +314,8 @@ async def save_reminder(message: Message, raw: str):
 
 @dp.message(Command("eslatmalar"))
 async def cmd_list_reminders(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
     reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
     if not reminders:
         await message.answer("Hozircha faol eslatmalar yo'q, bro.")
@@ -315,79 +400,79 @@ async def on_cancel_post(callback: CallbackQuery):
     await callback.answer("Bekor qilindi")
 
 
-@dp.message(Command("tarjima"))
+@dp.message(Command("tarjima"), flags={"ai": True})
 async def cmd_translate(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, tarjima uchun matn yoz. Misol: /tarjima Hello world")
         return
     try:
         text = await generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(Command("qisqartir"))
+@dp.message(Command("qisqartir"), flags={"ai": True})
 async def cmd_summarize(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qisqartirish uchun matn yubor.")
         return
     try:
         text = await generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(Command("kod"))
+@dp.message(Command("kod"), flags={"ai": True})
 async def cmd_code(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qanday kod kerakligini yoz. Misol: /kod Python'da port skaner")
         return
     try:
         text = await generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(Command("goya"))
+@dp.message(Command("goya"), flags={"ai": True})
 async def cmd_idea(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, qaysi soha bo'yicha g'oya kerak? Misol: /goya AI startap")
         return
     try:
         text = await generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(Command("tahlil"))
+@dp.message(Command("tahlil"), flags={"ai": True})
 async def cmd_polish(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, tahrirlash uchun matn yubor.")
         return
     try:
         text = await generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(Command("reja"))
+@dp.message(Command("reja"), flags={"ai": True})
 async def cmd_plan(message: Message, command: CommandObject):
     if not command.args:
         await message.answer("Bro, maqsadni yoz. Misol: /reja 1 oyda cybersecurity asoslarini o'rganish")
         return
     try:
         text = await generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
-@dp.message(F.photo)
+@dp.message(F.photo, flags={"ai": True})
 async def handle_photo(message: Message):
     photo_path = os.path.join(tempfile.gettempdir(), f"photo_{message.from_user.id}.jpg")
     try:
@@ -398,7 +483,7 @@ async def handle_photo(message: Message):
             img_bytes = f.read()
         prompt = message.caption if message.caption else "Ushbu rasmda nima tasvirlanganini o'zbek tilida batafsil tushuntirib ber."
         text = await generate_ai([types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt], SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Rasmni o'qishda xatolik: {e}")
     finally:
@@ -406,7 +491,7 @@ async def handle_photo(message: Message):
             os.remove(photo_path)
 
 
-@dp.message(F.voice)
+@dp.message(F.voice, flags={"ai": True})
 async def handle_voice(message: Message):
     voice_path = os.path.join(tempfile.gettempdir(), f"voice_{message.from_user.id}.ogg")
     try:
@@ -415,7 +500,7 @@ async def handle_voice(message: Message):
         with open(voice_path, "rb") as f:
             audio_bytes = f.read()
         text = await generate_ai([types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"), "Ushbu ovozli xabarni tingla va o'zbek tilida javob ber."], SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Ovozni o'qishda xatolik: {e}")
     finally:
@@ -423,7 +508,7 @@ async def handle_voice(message: Message):
             os.remove(voice_path)
 
 
-@dp.message(F.text)
+@dp.message(F.text, flags={"ai": True})
 async def handle_text(message: Message):
     # "/eslatma" yozilmasa ham "23.12 13:00 matn" eslatma deb olinadi
     if message.from_user.id == ADMIN_ID and DATED_REMINDER_RE.match(message.text.strip()):
@@ -431,13 +516,18 @@ async def handle_text(message: Message):
         return
     try:
         text = await generate_ai(message.text, SYSTEM_PROMPT)
-        await message.answer(text)
+        await answer_long(message, text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
 
 @app.get("/cron")
-async def check_cron():
+async def check_cron(request: Request, key: str = ""):
+    if CRON_SECRET:
+        bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if not (same_secret(key, CRON_SECRET) or same_secret(bearer, CRON_SECRET)):
+            raise HTTPException(status_code=403)
+
     now_uz = datetime.now(UZ_TZ)
     today_str = now_uz.strftime("%Y-%m-%d")
     sent_count = 0
@@ -485,10 +575,23 @@ async def check_cron():
 
 @app.post("/")
 async def telegram_webhook(request: Request):
+    if not bot or not same_secret(request.headers.get("x-telegram-bot-api-secret-token"), WEBHOOK_SECRET):
+        raise HTTPException(status_code=403)
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
     await dp.feed_update(bot, update)
     return {"ok": True}
+
+
+@app.get("/setup")
+async def setup_webhook():
+    """Joriy webhook manziliga maxfiy kalitni ulaydi. Manzilni o'zgartirmaydi, qayta ochish zararsiz."""
+    if not bot:
+        raise HTTPException(status_code=503, detail="BOT_TOKEN topilmadi")
+    info = await bot.get_webhook_info()
+    if not info.url:
+        raise HTTPException(status_code=409, detail="Webhook o'rnatilmagan")
+    return {"ok": await bot.set_webhook(info.url, secret_token=WEBHOOK_SECRET)}
 
 
 @app.get("/")
