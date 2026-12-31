@@ -54,6 +54,7 @@ HELP_TEXT = (
     "• /jadval — Bugungi va haftalik dars jadvalini ko'rish\n"
     "• /jadval_qosh [kun | darslar] — Kunlik dars jadvalini saqlash\n"
     "• /eslatma [vaqt matn] — Tadbir yoki vazifaga eslatma qo'yish\n"
+    "• Yoki oddiy yoz/ayt: ertaga soat 5 da Speaking Club borligini eslat\n"
     "• /eslatmalar — Faol eslatmalar ro'yxati\n"
     "• /eslatma_ochir [raqam] — Eslatmani o'chirish\n\n"
     "⚡ AI va Kanal vositalari:\n"
@@ -207,16 +208,86 @@ def parse_reminder(raw, now):
     return target, text.strip()
 
 
-async def generate_ai(contents, system_instruction=None):
+async def generate_response(contents, system_instruction=None, tools=None):
     if ai_client is None:
         raise RuntimeError("GEMINI_API_KEY topilmadi. Uni Vercel Environment Variables ga qo'shib, qayta deploy qil.")
-    config = types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
-    response = await ai_client.aio.models.generate_content(
+    config = types.GenerateContentConfig(system_instruction=system_instruction, tools=tools)
+    return await ai_client.aio.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=contents,
         config=config
     )
-    return response.text
+
+
+async def generate_ai(contents, system_instruction=None):
+    return (await generate_response(contents, system_instruction)).text
+
+
+REMINDER_TOOL = types.Tool(function_declarations=[types.FunctionDeclaration(
+    name="set_reminder",
+    description="Foydalanuvchi biror narsani ma'lum vaqtda eslatishni so'raganda eslatma saqlaydi.",
+    parameters=types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "when": types.Schema(
+                type=types.Type.STRING,
+                description="Eslatish vaqti, Toshkent vaqti bilan, qat'iy YYYY-MM-DD HH:MM formatida"
+            ),
+            "text": types.Schema(type=types.Type.STRING, description="Nimani eslatish kerakligi, qisqa, o'zbek tilida")
+        },
+        required=["when", "text"]
+    )
+)])
+# Xotirada bajarilgan eslatma shu belgi bilan turadi
+REMINDER_MARK = "[set_reminder bajarildi:"
+
+
+def chat_prompt(is_admin, now):
+    if not is_admin:
+        return SYSTEM_PROMPT + " Sen eslatma o'rnata olmaysan, so'rashsa shuni ochiq ayt."
+    return SYSTEM_PROMPT + (
+        f"\n\nHozir Toshkent vaqti bilan {now:%Y-%m-%d %H:%M}, {DAYS_UZ[now.weekday()]}.\n"
+        "Eslatmalar qoidasi:\n"
+        "- Foydalanuvchi biror narsani eslatishni so'rasa, set_reminder funksiyasini chaqir. "
+        "Bir nechta eslatma so'ralsa, har biri uchun alohida chaqir.\n"
+        "- Eslatishni so'ramasdan shunchaki reja yoki voqea haqida gapirsa, chaqirma.\n"
+        "- 'ertaga', 'indinga', 'juma kuni', '20 daqiqadan keyin' kabi iboralarni hozirgi vaqtdan hisobla.\n"
+        "- Kun aytilmasa, shu soatning eng yaqin kelajakdagi vaqtini ol.\n"
+        "- Soat 1 dan 6 gacha aytilib, 'tong', 'ertalab' yoki 'tunda' deyilmagan bo'lsa, tushdan keyingi vaqt deb tushun "
+        "(soat 5 = 17:00).\n"
+        "- Vaqt umuman aytilmagan bo'lsa, taxmin qilma, soat nechada eslatishni so'ra.\n"
+        f"- Funksiyani chaqirmasdan eslatma o'rnatildi dema va '{REMINDER_MARK}' yozuvini o'zing yozma."
+    )
+
+
+def store_reminder(target_dt, text):
+    reminders = kv_get("jarvis_reminders", [])
+    reminders.append({
+        "time": target_dt.strftime("%Y-%m-%d %H:%M"),
+        "text": text,
+        "sent": False
+    })
+    if kv_set("jarvis_reminders", reminders):
+        return True, f"⏰ Eslatma o'rnatildi, bro:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')} ({DAYS_UZ[target_dt.weekday()]})\n📝 {text}"
+    return False, "❌ Bazaga yozilmadi, bro! KV_REST_API_URL yoki KV_REST_API_TOKEN topilmadi."
+
+
+def run_reminder_call(args, now):
+    """set_reminder chaqiruvini tekshirib bajaradi: (foydalanuvchiga javob, xotiraga yozuv)."""
+    text = str(args.get("text") or "").strip()
+    try:
+        target = datetime.strptime(str(args.get("when")).strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M")
+        target = target.replace(tzinfo=now.tzinfo)
+    except ValueError:
+        target = None
+    if target is None or not text:
+        reply = "Vaqtini tushunmadim, bro. Kun va soatini aniqroq yoz, masalan: ertaga 17:00 da Speaking Club borligini eslat."
+        return reply, reply
+    if target <= now:
+        reply = f"Bu vaqt o'tib ketgan, bro: {target.strftime('%d.%m.%Y %H:%M')}. Qachon eslatay?"
+        return reply, reply
+    ok, reply = store_reminder(target, text)
+    return reply, f"{REMINDER_MARK} {target.strftime('%Y-%m-%d %H:%M')} — {text}]" if ok else reply
 
 
 def history_key(message: Message):
@@ -232,8 +303,20 @@ async def chat_ai(message: Message, parts, user_text):
         for h in history
     ]
     contents.append(types.Content(role="user", parts=parts))
-    text = await generate_ai(contents, SYSTEM_PROMPT)
-    await answer_long(message, text)
+    now = datetime.now(UZ_TZ)
+    is_admin = message.from_user.id == ADMIN_ID
+    response = await generate_response(contents, chat_prompt(is_admin, now), [REMINDER_TOOL] if is_admin else None)
+    calls = [c for c in (response.function_calls or []) if c.name == "set_reminder"] if is_admin else []
+    if calls:
+        results = [run_reminder_call(c.args or {}, now) for c in calls]
+        await answer_long(message, "\n\n".join(r[0] for r in results))
+        text = "\n".join(r[1] for r in results)
+    else:
+        text = response.text
+        if text and REMINDER_MARK in text:
+            # Model funksiyani chaqirmay, bajarilgandek yozgan: yolg'on tasdiq bermaymiz
+            text = "Eslatma saqlanmadi, bro. Qaytadan yozib yubor yoki /eslatma 18:30 matn ko'rinishida qo'y."
+        await answer_long(message, text)
     if text and text.strip():
         history += [
             {"role": "user", "text": user_text[:HISTORY_MAX_CHARS]},
@@ -336,17 +419,7 @@ async def save_reminder(message: Message, raw: str):
         )
         return
 
-    reminders = kv_get("jarvis_reminders", [])
-    reminders.append({
-        "time": target_dt.strftime("%Y-%m-%d %H:%M"),
-        "text": text,
-        "sent": False
-    })
-    ok = kv_set("jarvis_reminders", reminders)
-    if ok:
-        await message.answer(f"⏰ Eslatma o'rnatildi, bro:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')}\n📝 {text}")
-    else:
-        await message.answer("❌ Bazaga yozilmadi, bro! KV_REST_API_URL yoki KV_REST_API_TOKEN topilmadi.")
+    await message.answer(store_reminder(target_dt, text)[1])
 
 
 @dp.message(Command("eslatmalar"))
