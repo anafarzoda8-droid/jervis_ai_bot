@@ -2,6 +2,8 @@ import os
 import re
 import hmac
 import json
+import secrets
+import calendar
 import hashlib
 import tempfile
 import requests
@@ -9,8 +11,10 @@ from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, HTTPException, Request
 from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.flags import get_flag
-from aiogram.filters import CommandStart, Command, CommandObject
-from aiogram.types import Message, Update, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import CommandStart, Command, CommandObject, ExceptionTypeFilter
+from aiogram.types import (
+    BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+)
 from google import genai
 from google.genai import types
 
@@ -48,26 +52,61 @@ SYSTEM_PROMPT = (
     "samimiy, aniq, lo'nda va tushunarli ber."
 )
 
-HELP_TEXT = (
-    "🤖 J.A.R.V.I.S. Tizimi Buyruqlari, bro:\n\n"
-    "📅 Dars jadvali va Eslatmalar:\n"
-    "• /jadval — Bugungi va haftalik dars jadvalini ko'rish\n"
-    "• /jadval_qosh [kun | darslar] — Kunlik dars jadvalini saqlash\n"
-    "• /eslatma [vaqt matn] — Tadbir yoki vazifaga eslatma qo'yish\n"
-    "• Yoki oddiy yoz/ayt: ertaga soat 5 da Speaking Club borligini eslat\n"
-    "• /eslatmalar — Faol eslatmalar ro'yxati\n"
-    "• /eslatma_ochir [raqam] — Eslatmani o'chirish\n\n"
-    "⚡ AI va Kanal vositalari:\n"
-    "• /post [mavzu] — Kanal uchun AI post tayyorlash va joylash\n"
-    "• /tarjima [matn] — O'zbek ↔ Ingliz/Rus tillariga tarjima\n"
-    "• /qisqartir [matn] — Uzun matnning asosiy mag'zini chiqarish\n"
-    "• /kod [vazifa] — Dasturlash bo'yicha kod yozish va xato tuzatish\n"
-    "• /goya [mavzu] — Startap va loyihalar uchun g'oyalar generatsiyasi\n"
-    "• /tahlil [matn] — Matnni tahrirlash va professional ko'rinishga keltirish\n"
-    "• /reja [maqsad] — Bosqichma-bosqich harakatlar rejasini tuzish\n"
-    "• /tozala — Suhbat xotirasini tozalash\n"
-    "• /yordam — Buyruqlar ro'yxatini ko'rish"
-)
+# Telegram'dagi "/" menyusi va /yordam shu ro'yxatlardan tuziladi
+ADMIN_COMMANDS = [
+    ("bugun", "Bugungi kun: darslar, eslatmalar, ob-havo"),
+    ("eslatma", "Eslatma qo'yish"),
+    ("eslatmalar", "Faol eslatmalar"),
+    ("eslatma_ochir", "Eslatmani o'chirish"),
+    ("vazifa", "Vazifa qo'shish"),
+    ("vazifalar", "Vazifalar ro'yxati"),
+    ("vazifa_ochir", "Vazifani o'chirish"),
+    ("xarajat", "Xarajat yozish"),
+    ("xarajatlar", "Shu oy xarajatlari"),
+    ("xarajat_ochir", "Oxirgi xarajatni o'chirish"),
+    ("eslab_qol", "Doimiy xotiraga yozish"),
+    ("xotira", "Doimiy xotira"),
+    ("xotira_ochir", "Doimiy xotiradan o'chirish"),
+    ("jadval", "Dars jadvali"),
+    ("jadval_qosh", "Dars jadvalini saqlash"),
+    ("qidir", "Internetdan qidirish"),
+    ("post", "Kanalga AI post"),
+    ("post_reja", "Postni rejalashtirish"),
+    ("postlar", "Rejadagi postlar"),
+    ("post_ochir", "Rejadagi postni bekor qilish")
+]
+PUBLIC_COMMANDS = [
+    ("tarjima", "Matnni tarjima qilish"),
+    ("qisqartir", "Matnni qisqartirish"),
+    ("kod", "Kod yozish va tuzatish"),
+    ("goya", "G'oyalar"),
+    ("tahlil", "Matnni tahrirlash"),
+    ("reja", "Harakatlar rejasi"),
+    ("obhavo", "Ob-havo"),
+    ("kurs", "Valyuta kursi"),
+    ("tozala", "Suhbat xotirasini tozalash"),
+    ("yordam", "Buyruqlar ro'yxati")
+]
+
+
+def help_text(is_admin):
+    lines = ["🤖 J.A.R.V.I.S. buyruqlari, bro:\n"]
+    if is_admin:
+        lines += [f"• /{c} — {t}" for c, t in ADMIN_COMMANDS] + [""]
+    lines += [f"• /{c} — {t}" for c, t in PUBLIC_COMMANDS]
+    if is_admin:
+        lines.append(
+            "\n💬 Oddiy yozsang yoki aytsang ham tushunaman:\n"
+            "• Ertaga soat 5 da Speaking Club borligini eslat\n"
+            "• Har dushanba 9 da darsni eslat\n"
+            "• Yo'q, 6 da qil\n"
+            "• Vazifalarimga taqdimotni qo'sh\n"
+            "• Tushlikka 35 ming ketdi\n"
+            "• Eslab qol: startapim nomi Pokla AI"
+        )
+    lines.append("\n📎 Rasm, ovozli xabar, PDF va matnli fayl ham yuborishing mumkin.")
+    return "\n".join(lines)
+
 
 DAYS_UZ = {
     0: "Dushanba",
@@ -95,6 +134,28 @@ def kv_get(key, default):
         return json.loads(res) if isinstance(res, str) else res
     except Exception:
         return default
+
+
+class KVError(Exception):
+    pass
+
+
+def kv_load(key, default):
+    """kv_get kabi, lekin baza xato bersa KVError. Ro'yxatni o'zgartirishdan oldin shu ishlatiladi:
+    aks holda bir martalik uzilish butun ro'yxatni bo'sh qilib qayta yozib yuborardi."""
+    try:
+        r = requests.get(f"{KV_URL}/get/{key}", headers={"Authorization": f"Bearer {KV_TOKEN}"}, timeout=4)
+        r.raise_for_status()
+        res = r.json()["result"]
+        value = json.loads(res) if isinstance(res, str) else res
+    except Exception:
+        raise KVError("❌ Baza javob bermadi, bro. Birozdan keyin qayta urinib ko'r.")
+    return default if value is None else value
+
+
+def kv_save(key, value, ttl=None):
+    if not kv_set(key, value, ttl):
+        raise KVError("❌ Bazaga yozilmadi, bro. Birozdan keyin qayta urinib ko'r.")
 
 
 def kv_set(key, value, ttl=None):
@@ -223,116 +284,533 @@ async def generate_ai(contents, system_instruction=None):
     return (await generate_response(contents, system_instruction)).text
 
 
-REMINDER_TOOL = types.Tool(function_declarations=[types.FunctionDeclaration(
-    name="set_reminder",
-    description="Foydalanuvchi biror narsani ma'lum vaqtda eslatishni so'raganda eslatma saqlaydi.",
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "when": types.Schema(
-                type=types.Type.STRING,
-                description="Eslatish vaqti, Toshkent vaqti bilan, qat'iy YYYY-MM-DD HH:MM formatida"
-            ),
-            "text": types.Schema(type=types.Type.STRING, description="Nimani eslatish kerakligi, qisqa, o'zbek tilida")
-        },
-        required=["when", "text"]
-    )
-)])
-# Xotirada bajarilgan eslatma shu belgi bilan turadi
-REMINDER_MARK = "[set_reminder bajarildi:"
+REPEATS = {"daily": "har kuni", "weekdays": "ish kunlari", "weekly": "har hafta", "monthly": "har oy"}
+FIRED_TTL = 7 * 24 * 3600
+# Bot bajargan amallar xotirada shu belgi bilan turadi
+ACTION_MARK = "[amal bajarildi:"
+ACTION_MARK_RE = re.compile(r"\[(?:amal|set_reminder) bajarildi:")
+
+REPEAT_RE = re.compile(
+    r"^har\s+(kuni?|ish\s+kuni|" + "|".join(d.lower() for d in DAYS_UZ.values()) + r")\s+(\d{1,2}:\d{2}\s+.+)$",
+    re.IGNORECASE | re.DOTALL
+)
 
 
-def chat_prompt(is_admin, now):
+def new_id():
+    return secrets.token_hex(4)
+
+
+def fmt_dt(dt):
+    return f"{dt.strftime('%d.%m.%Y %H:%M')} ({DAYS_UZ[dt.weekday()]})"
+
+
+def parse_dt(value):
+    return datetime.strptime(str(value).strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M").replace(tzinfo=UZ_TZ)
+
+
+def with_ids(items):
+    """Eski, id'siz yozuvlarga har o'qishda bir xil chiqadigan id beradi."""
+    seen = set()
+    for item in items:
+        if not item.get("id"):
+            base = f"{item.get('time')}|{item.get('text')}"
+            k = 0
+            while True:
+                candidate = hashlib.sha1(f"{base}|{k}".encode()).hexdigest()[:8]
+                if candidate not in seen:
+                    break
+                k += 1
+            item["id"] = candidate
+        seen.add(item["id"])
+    return items
+
+
+def find_item(items, item_id):
+    return next((x for x in items if x["id"] == str(item_id)), None)
+
+
+def by_number(items, raw):
+    """Foydalanuvchi yozgan 1 dan boshlanadigan raqam bo'yicha yozuv, topilmasa None."""
+    raw = (raw or "").strip()
+    if not raw.isdecimal() or not 1 <= int(raw) <= len(items):
+        return None
+    return items[int(raw) - 1]
+
+
+# ---------- Eslatmalar ----------
+
+def load_reminders():
+    items = with_ids([r for r in kv_load("jarvis_reminders", []) if not r.get("sent")])
+    return sorted(items, key=lambda r: r["time"])
+
+
+def next_time(target, repeat, day, now):
+    """Takrorlanuvchi eslatmaning hozirdan keyingi birinchi vaqti."""
+    while target <= now:
+        if repeat == "monthly":
+            year, month = (target.year + 1, 1) if target.month == 12 else (target.year, target.month + 1)
+            target = target.replace(year=year, month=month, day=min(day, calendar.monthrange(year, month)[1]))
+        else:
+            target += timedelta(days=7 if repeat == "weekly" else 1)
+            while repeat == "weekdays" and target.weekday() > 4:
+                target += timedelta(days=1)
+    return target
+
+
+def clean_before(values):
+    result = set()
+    for v in values or []:
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            continue
+        if 0 < v <= 43200:
+            result.add(v)
+    return sorted(result, reverse=True)[:5]
+
+
+def passed_before(before, target, now):
+    return [m for m in before if target - timedelta(minutes=m) <= now]
+
+
+def fmt_minutes(m):
+    if m % 1440 == 0:
+        return f"{m // 1440} kun"
+    if m % 60 == 0:
+        return f"{m // 60} soat"
+    return f"{m} daqiqa"
+
+
+def describe_reminder(r):
+    lines = [f"🕒 {fmt_dt(parse_dt(r['time']))}"]
+    if r.get("repeat"):
+        lines.append(f"🔁 {REPEATS[r['repeat']]}")
+    if r.get("before"):
+        lines.append("⏳ Oldindan: " + ", ".join(fmt_minutes(m) for m in r["before"]) + " qolganda")
+    lines.append(f"📝 {r['text']}")
+    return "\n".join(lines)
+
+
+def store_reminder(target, text, repeat="", before=None):
+    now = datetime.now(UZ_TZ)
+    before = clean_before(before)
+    r = {
+        "id": new_id(), "time": target.strftime("%Y-%m-%d %H:%M"), "text": text, "sent": False,
+        "repeat": repeat if repeat in REPEATS else "", "day": target.day,
+        "before": before, "before_sent": passed_before(before, target, now)
+    }
+    kv_save("jarvis_reminders", load_reminders() + [r])
+    return r
+
+
+def reminder_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Bajarildi", callback_data="rem:done")],
+        [
+            InlineKeyboardButton(text="⏰ 10 daqiqadan keyin", callback_data="rem:snooze"),
+            InlineKeyboardButton(text="📅 Ertaga", callback_data="rem:tomorrow")
+        ]
+    ])
+
+
+# ---------- Vazifalar, xarajatlar, doimiy xotira, rejalashtirilgan postlar ----------
+
+def load_tasks():
+    return with_ids(kv_load("jarvis_tasks", []))
+
+
+def open_tasks(tasks):
+    return [t for t in tasks if not t.get("done")]
+
+
+def add_task(text):
+    task = {"id": new_id(), "text": text, "done": None}
+    kv_save("jarvis_tasks", load_tasks() + [task])
+    return task
+
+
+def finish_task(task_id, remove=False):
+    tasks = load_tasks()
+    task = find_item(open_tasks(tasks), task_id)
+    if not task:
+        return None
+    if remove:
+        tasks.remove(task)
+    else:
+        task["done"] = datetime.now(UZ_TZ).strftime("%Y-%m-%d")
+    kv_save("jarvis_tasks", tasks)
+    return task
+
+
+def tasks_view(tasks):
+    items = open_tasks(tasks)
+    if not items:
+        return "Ochiq vazifa yo'q, bro. Qo'shish: /vazifa Taqdimotni tayyorlash", None
+    lines = ["📋 VAZIFALAR:\n"] + [f"{n}. {t['text']}" for n, t in enumerate(items, 1)]
+    rows = [
+        [InlineKeyboardButton(text=f"✅ {n}. {t['text'][:40]}", callback_data=f"task:{t['id']}")]
+        for n, t in enumerate(items[:20], 1)
+    ]
+    return split_text("\n".join(lines))[0], InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+AMOUNT_RE = re.compile(r"(\d{1,3}(?:[ .,]\d{3})+|\d+(?:[.,]\d+)?)\s*(ming|mln|million|k)?(?!\w)", re.IGNORECASE)
+
+
+def parse_expense(raw):
+    """'35000 tushlik', 'tushlik 35 000', 'taksi 20 ming' -> (summa, nomi)."""
+    raw = re.sub(r"(\d)(so['‘’ʻ]?m)\b", r"\1 \2", raw, flags=re.IGNORECASE)
+
+    def value(m):
+        number, unit = m.group(1), (m.group(2) or "").lower()
+        if re.fullmatch(r"\d{1,3}(?:[ .,]\d{3})+", number):
+            base = float(re.sub(r"[ .,]", "", number))
+        else:
+            base = float(number.replace(",", "."))
+        return round(base * {"": 1, "k": 1000, "ming": 1000}.get(unit, 1000000))
+
+    # "2 ta non 8000" da summa eng katta son
+    m = max(AMOUNT_RE.finditer(raw), key=value, default=None)
+    if not m:
+        raise ValueError("Summa yo'q")
+    amount = value(m)
+    text = " ".join((raw[:m.start()] + " " + raw[m.end():]).split())
+    text = re.sub(r"^so['‘’ʻ]?m\b\s*|\s*\bso['‘’ʻ]?m$", "", text, flags=re.IGNORECASE)
+    if amount <= 0:
+        raise ValueError("Summa noto'g'ri")
+    return amount, text or "Boshqa"
+
+
+def fmt_money(amount):
+    return f"{amount:,}".replace(",", " ") + " so'm"
+
+
+def expense_key(dt):
+    return f"jarvis_expenses_{dt:%Y-%m}"
+
+
+def add_expense(amount, text, category=""):
+    now = datetime.now(UZ_TZ)
+    items = kv_load(expense_key(now), [])
+    items.append({
+        "date": now.strftime("%Y-%m-%d"), "amount": amount, "text": text,
+        "category": (category or text).strip().capitalize()
+    })
+    kv_save(expense_key(now), items)
+    return sum(x["amount"] for x in items)
+
+
+def expense_report(items, title):
+    totals = {}
+    for x in items:
+        totals[x["category"]] = totals.get(x["category"], 0) + x["amount"]
+    lines = [f"💸 {title}: {fmt_money(sum(totals.values()))}"]
+    lines += [f"• {c}: {fmt_money(v)}" for c, v in sorted(totals.items(), key=lambda p: -p[1])]
+    return "\n".join(lines)
+
+
+def load_facts():
+    return with_ids(kv_load("jarvis_facts", []))
+
+
+def add_fact(text):
+    fact = {"id": new_id(), "text": text[:500]}
+    kv_save("jarvis_facts", (load_facts() + [fact])[-100:])
+    return fact
+
+
+def load_posts():
+    return sorted(with_ids(kv_load("jarvis_posts", [])), key=lambda p: p["time"])
+
+
+# ---------- Ob-havo va valyuta ----------
+
+WEATHER_LAT = os.environ.get("WEATHER_LAT") or "41.31"
+WEATHER_LON = os.environ.get("WEATHER_LON") or "69.28"
+
+
+def weather_name(code):
+    for limit, name in [(0, "☀️ ochiq"), (3, "⛅ bulutli"), (48, "🌫 tuman"), (57, "🌦 mayda yomg'ir"),
+                        (67, "🌧 yomg'ir"), (77, "❄️ qor"), (82, "🌧 jala"), (86, "❄️ qor"), (99, "⛈ momaqaldiroq")]:
+        if code <= limit:
+            return name
+    return ""
+
+
+def weather_text():
+    try:
+        r = requests.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": WEATHER_LAT, "longitude": WEATHER_LON, "timezone": "Asia/Tashkent", "forecast_days": 1,
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
+        }, timeout=6)
+        r.raise_for_status()
+        d = {k: v[0] for k, v in r.json()["daily"].items()}
+        text = f"🌤 Ob-havo: {weather_name(d['weather_code'])}, {round(d['temperature_2m_min'])}…{round(d['temperature_2m_max'])}°C"
+        if d.get("precipitation_probability_max") is not None:
+            text += f", yog'in ehtimoli {d['precipitation_probability_max']}%"
+        return text
+    except Exception:
+        return None
+
+
+def rates_text():
+    try:
+        r = requests.get("https://cbu.uz/uz/arkhiv-kursov-valyut/json/", timeout=6)
+        r.raise_for_status()
+        rates = {x["Ccy"]: x for x in r.json()}
+        lines = []
+        for ccy in ("USD", "EUR", "RUB"):
+            diff = float(rates[ccy]["Diff"])
+            lines.append(f"• {ccy}: {float(rates[ccy]['Rate']):,.2f} so'm ({diff:+.2f})".replace(",", " "))
+        return f"💵 Markaziy bank kursi ({rates['USD']['Date']}):\n" + "\n".join(lines)
+    except Exception:
+        return None
+
+
+# ---------- AI bajara oladigan amallar ----------
+
+def make_tool(name, description, props, required):
+    kinds = {
+        "str": lambda d: types.Schema(type=types.Type.STRING, description=d),
+        "int": lambda d: types.Schema(type=types.Type.INTEGER, description=d),
+        "ints": lambda d: types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.INTEGER), description=d),
+        "repeat": lambda d: types.Schema(type=types.Type.STRING, enum=["none", *REPEATS], description=d)
+    }
+    return types.FunctionDeclaration(name=name, description=description, parameters=types.Schema(
+        type=types.Type.OBJECT, properties={k: kinds[t](d) for k, (t, d) in props.items()}, required=required
+    ))
+
+
+WHEN = "Toshkent vaqti bilan, qat'iy YYYY-MM-DD HH:MM formatida"
+BEFORE = "Asosiy vaqtdan necha daqiqa oldin ham ogohlantirish (1 kun = 1440, 1 soat = 60)"
+ACTIONS_TOOL = types.Tool(function_declarations=[
+    make_tool("set_reminder", "Foydalanuvchi biror narsani eslatishni so'raganda yangi eslatma saqlaydi.", {
+        "when": ("str", WHEN), "text": ("str", "Nimani eslatish, qisqa, o'zbek tilida"),
+        "repeat": ("repeat", "Takrorlanishi"), "before_minutes": ("ints", BEFORE)}, ["when", "text"]),
+    make_tool("update_reminder", "Mavjud eslatmaning vaqti, matni yoki takrorini o'zgartiradi. Faqat o'zgaradigan maydonlar beriladi.", {
+        "id": ("str", "Eslatma id'si"), "when": ("str", WHEN), "text": ("str", "Yangi matn"),
+        "repeat": ("repeat", "Yangi takror"), "before_minutes": ("ints", BEFORE)}, ["id"]),
+    make_tool("delete_reminder", "Eslatmani o'chiradi.", {"id": ("str", "Eslatma id'si")}, ["id"]),
+    make_tool("add_task", "Vaqti aytilmagan ishni vazifalar ro'yxatiga qo'shadi.", {"text": ("str", "Vazifa matni")}, ["text"]),
+    make_tool("complete_task", "Vazifani bajarilgan deb belgilaydi.", {"id": ("str", "Vazifa id'si")}, ["id"]),
+    make_tool("delete_task", "Vazifani bajarilmagan holda ro'yxatdan o'chiradi.", {"id": ("str", "Vazifa id'si")}, ["id"]),
+    make_tool("add_expense", "Foydalanuvchi sarflagan pulini xarajatlarga yozadi.", {
+        "amount": ("int", "Summa so'mda, to'liq son (35 ming = 35000)"), "text": ("str", "Nimaga sarflangani"),
+        "category": ("str", "Umumiy toifa: Ovqat, Transport, O'qish, Kiyim, Ko'ngilochar, Uy, Sog'liq yoki Boshqa")},
+        ["amount", "text", "category"]),
+    make_tool("remember_fact", "Foydalanuvchi 'eslab qol' degan ma'lumotni doimiy xotiraga yozadi.", {
+        "text": ("str", "Ma'lumot, to'liq va mustaqil gap ko'rinishida")}, ["text"]),
+    make_tool("forget_fact", "Doimiy xotiradagi ma'lumotni o'chiradi.", {"id": ("str", "Ma'lumot id'si")}, ["id"]),
+    make_tool("web_search", "Yangilik, narx, natija kabi yangi ma'lumot kerak bo'lganda internetdan qidiradi.", {
+        "query": ("str", "To'liq va mustaqil savol")}, ["query"])
+])
+
+
+def chat_prompt(is_admin, now, use_tools=True):
     if not is_admin:
         return SYSTEM_PROMPT + " Sen eslatma o'rnata olmaysan, so'rashsa shuni ochiq ayt."
-    return SYSTEM_PROMPT + (
-        f"\n\nHozir Toshkent vaqti bilan {now:%Y-%m-%d %H:%M}, {DAYS_UZ[now.weekday()]}.\n"
-        "Eslatmalar qoidasi:\n"
-        "- Foydalanuvchi biror narsani eslatishni so'rasa, set_reminder funksiyasini chaqir. "
-        "Bir nechta eslatma so'ralsa, har biri uchun alohida chaqir.\n"
-        "- Eslatishni so'ramasdan shunchaki reja yoki voqea haqida gapirsa, chaqirma.\n"
-        "- 'ertaga', 'indinga', 'juma kuni', '20 daqiqadan keyin' kabi iboralarni hozirgi vaqtdan hisobla.\n"
-        "- Kun aytilmasa, shu soatning eng yaqin kelajakdagi vaqtini ol.\n"
+    text = SYSTEM_PROMPT + f"\n\nHozir Toshkent vaqti bilan {now:%Y-%m-%d %H:%M}, {DAYS_UZ[now.weekday()]}."
+    facts = with_ids(kv_get("jarvis_facts", []))
+    if facts:
+        text += "\n\nFoydalanuvchi haqida doimiy xotira:\n" + "\n".join(f"- id={f['id']}: {f['text']}" for f in facts)
+    if not use_tools:
+        return text + "\n\nBu xabarda eslatma qo'yish kabi amallarni bajara olmaysan, bajardim dema."
+    reminders = with_ids([r for r in kv_get("jarvis_reminders", []) if not r.get("sent")])
+    if reminders:
+        text += "\n\nFaol eslatmalar:\n" + "\n".join(
+            f"- id={r['id']}: {r['time']}, {REPEATS.get(r.get('repeat'), 'bir marta')}: {r['text']}" for r in reminders)
+    tasks = open_tasks(with_ids(kv_get("jarvis_tasks", [])))
+    if tasks:
+        text += "\n\nOchiq vazifalar:\n" + "\n".join(f"- id={t['id']}: {t['text']}" for t in tasks)
+    return text + (
+        "\n\nAmallar qoidasi:\n"
+        "- Eslatishni so'rasa set_reminder chaqir, bir nechta bo'lsa har biri uchun alohida. "
+        "Eslatishni so'ramasdan shunchaki reja yoki voqea haqida gapirsa, chaqirma.\n"
+        "- Hozirgina qo'yilgan yoki mavjud eslatmani tuzatsa ('yo'q, 6 da qil'), yangisini qo'shma, update_reminder chaqir.\n"
+        "- 'ertaga', 'indinga', 'juma kuni', '20 daqiqadan keyin' kabi iboralarni hozirgi vaqtdan hisobla. "
+        "Kun aytilmasa, shu soatning eng yaqin kelajakdagi vaqtini ol.\n"
         "- Soat 1 dan 6 gacha aytilib, 'tong', 'ertalab' yoki 'tunda' deyilmagan bo'lsa, tushdan keyingi vaqt deb tushun "
         "(soat 5 = 17:00).\n"
         "- Vaqt umuman aytilmagan bo'lsa, taxmin qilma, soat nechada eslatishni so'ra.\n"
-        f"- Funksiyani chaqirmasdan eslatma o'rnatildi dema va '{REMINDER_MARK}' yozuvini o'zing yozma."
+        "- 'har dushanba' = weekly, 'har kuni' = daily, 'ish kunlari' = weekdays, 'har oy' = monthly; when birinchi sana. "
+        "Haftada bir necha kun bo'lsa, har kuni uchun alohida weekly eslatma qo'y.\n"
+        "- before_minutes ni faqat oldindan ogohlantirishni so'rasa yoki tadbir muhim desa ber (muhim bo'lsa 1440 va 60).\n"
+        "- O'chirish, o'zgartirish yoki bajarildi deyishda id'ni yuqoridagi ro'yxatdan ol. Qaysi biri noaniq bo'lsa, so'ra.\n"
+        "- add_expense ni faqat pul sarflaganini aytganda, remember_fact ni faqat eslab qolishni so'raganda chaqir.\n"
+        "- id'larni foydalanuvchiga ko'rsatma.\n"
+        f"- Funksiyani chaqirmasdan amal bajarildi dema va '{ACTION_MARK}' yozuvini o'zing yozma."
     )
 
 
-def store_reminder(target_dt, text):
-    reminders = kv_get("jarvis_reminders", [])
-    reminders.append({
-        "time": target_dt.strftime("%Y-%m-%d %H:%M"),
-        "text": text,
-        "sent": False
-    })
-    if kv_set("jarvis_reminders", reminders):
-        return True, f"⏰ Eslatma o'rnatildi, bro:\n🕒 {target_dt.strftime('%d.%m.%Y %H:%M')} ({DAYS_UZ[target_dt.weekday()]})\n📝 {text}"
-    return False, "❌ Bazaga yozilmadi, bro! KV_REST_API_URL yoki KV_REST_API_TOKEN topilmadi."
+async def search_web(query):
+    response = await generate_response(
+        f"Internetdan qidirib, o'zbek tilida aniq va qisqa javob ber. Bugun {datetime.now(UZ_TZ):%Y-%m-%d}.\nSavol: {query}",
+        SYSTEM_PROMPT, [types.Tool(google_search=types.GoogleSearch())]
+    )
+    text = (response.text or "").strip()
+    if not text:
+        return "Internetdan javob topilmadi, bro."
+    meta = response.candidates[0].grounding_metadata if response.candidates else None
+    sources = []
+    for chunk in (meta.grounding_chunks if meta else None) or []:
+        title = chunk.web.title if chunk.web else None
+        if title and title not in sources:
+            sources.append(title)
+    return text + ("\n\n🔎 Manbalar: " + ", ".join(sources[:4]) if sources else "\n\n⚠️ Manba topilmadi, ma'lumotni tekshirib ol.")
 
 
-def run_reminder_call(args, now):
-    """set_reminder chaqiruvini tekshirib bajaradi: (foydalanuvchiga javob, xotiraga yozuv)."""
+async def run_action(name, args, now):
+    """AI so'ragan amalni tekshirib bajaradi: (foydalanuvchiga javob, xotiraga yozuv)."""
     text = str(args.get("text") or "").strip()
-    try:
-        target = datetime.strptime(str(args.get("when")).strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M")
-        target = target.replace(tzinfo=now.tzinfo)
-    except ValueError:
-        target = None
-    if target is None or not text:
-        reply = "Vaqtini tushunmadim, bro. Kun va soatini aniqroq yoz, masalan: ertaga 17:00 da Speaking Club borligini eslat."
+
+    def done(reply, note):
+        return reply, f"{ACTION_MARK} {note}]"
+
+    def fail(reply):
         return reply, reply
-    if target <= now:
-        reply = f"Bu vaqt o'tib ketgan, bro: {target.strftime('%d.%m.%Y %H:%M')}. Qachon eslatay?"
+
+    if name in ("set_reminder", "update_reminder"):
+        reminders = load_reminders() if name == "update_reminder" else []
+        current = find_item(reminders, args.get("id")) if name == "update_reminder" else {}
+        if current is None:
+            return fail("Bunday eslatma topilmadi, bro. /eslatmalar ni ko'r.")
+        text = text or current.get("text", "")
+        repeat = args.get("repeat") or current.get("repeat", "")
+        repeat = repeat if repeat in REPEATS else ""
+        try:
+            target = parse_dt(args.get("when") or current.get("time"))
+        except ValueError:
+            target = None
+        if target is None or not text:
+            return fail("Vaqtini tushunmadim, bro. Kun va soatini aniqroq yoz, masalan: ertaga 17:00 da Speaking Club borligini eslat.")
+        day = target.day if args.get("when") else current.get("day", target.day)
+        if target <= now and repeat:
+            target = next_time(target, repeat, day, now)
+        if target <= now:
+            return fail(f"Bu vaqt o'tib ketgan, bro: {fmt_dt(target)}. Qachon eslatay?")
+        if name == "set_reminder":
+            r = store_reminder(target, text, repeat, args.get("before_minutes"))
+            return done("⏰ Eslatma o'rnatildi, bro:\n" + describe_reminder(r), f"eslatma saqlandi {r['time']} — {text}")
+        before = clean_before(args["before_minutes"]) if args.get("before_minutes") is not None else current.get("before", [])
+        current.update(time=target.strftime("%Y-%m-%d %H:%M"), text=text, repeat=repeat, day=day,
+                       before=before, before_sent=passed_before(before, target, now))
+        kv_save("jarvis_reminders", reminders)
+        return done("✏️ Eslatma o'zgartirildi, bro:\n" + describe_reminder(current), f"eslatma o'zgartirildi {current['time']} — {text}")
+
+    if name == "delete_reminder":
+        reminders = load_reminders()
+        r = find_item(reminders, args.get("id"))
+        if not r:
+            return fail("Bunday eslatma topilmadi, bro. /eslatmalar ni ko'r.")
+        reminders.remove(r)
+        kv_save("jarvis_reminders", reminders)
+        return done(f"🗑 Eslatma o'chirildi, bro: {r['text']}", f"eslatma o'chirildi — {r['text']}")
+
+    if name in ("complete_task", "delete_task"):
+        task = finish_task(args.get("id"), remove=name == "delete_task")
+        if not task:
+            return fail("Bunday vazifa topilmadi, bro. /vazifalar ni ko'r.")
+        if name == "delete_task":
+            return done(f"🗑 Vazifa o'chirildi: {task['text']}", f"vazifa o'chirildi — {task['text']}")
+        return done(f"✅ Bajarildi, zo'r bro: {task['text']}", f"vazifa bajarildi — {task['text']}")
+
+    if name == "forget_fact":
+        facts = load_facts()
+        fact = find_item(facts, args.get("id"))
+        if not fact:
+            return fail("Bunday ma'lumot xotirada yo'q, bro. /xotira ni ko'r.")
+        facts.remove(fact)
+        kv_save("jarvis_facts", facts)
+        return done(f"🗑 Xotiradan o'chirildi: {fact['text']}", "ma'lumot xotiradan o'chirildi")
+
+    if name == "web_search":
+        reply = await search_web(str(args.get("query") or ""))
         return reply, reply
-    ok, reply = store_reminder(target, text)
-    return reply, f"{REMINDER_MARK} {target.strftime('%Y-%m-%d %H:%M')} — {text}]" if ok else reply
+
+    if not text:
+        return fail("Matnini tushunmadim, bro. Aniqroq yoz.")
+    if name == "add_task":
+        add_task(text)
+        return done(f"📋 Vazifa qo'shildi, bro: {text}", f"vazifa qo'shildi — {text}")
+    if name == "remember_fact":
+        add_fact(text)
+        return done(f"🧠 Eslab qoldim, bro: {text}", f"doimiy xotiraga yozildi — {text}")
+    if name == "add_expense":
+        try:
+            amount = int(args.get("amount"))
+        except (TypeError, ValueError):
+            amount = 0
+        if amount <= 0:
+            return fail("Summani tushunmadim, bro. Masalan: tushlik 35000")
+        total = add_expense(amount, text, str(args.get("category") or ""))
+        return done(f"💸 Yozildi, bro: {text} — {fmt_money(amount)}\nBu oy jami: {fmt_money(total)}",
+                    f"xarajat yozildi — {text} {amount}")
+    return fail("Bu amalni bajara olmayman, bro.")
 
 
 def history_key(message: Message):
     return f"jarvis_chat_{message.chat.id}_{message.from_user.id}"
 
 
-async def chat_ai(message: Message, parts, user_text):
-    """Oldingi suhbatni hisobga olib javob beradi. Xotirada rasm yoki ovoz o'rniga user_text saqlanadi."""
+def remember_turn(message: Message, user_text, text):
+    if not text or not text.strip():
+        return
     key = history_key(message)
-    history = kv_get(key, [])
+    history = kv_get(key, []) + [
+        {"role": "user", "text": user_text[:HISTORY_MAX_CHARS]},
+        {"role": "model", "text": text[:HISTORY_MAX_CHARS]}
+    ]
+    kv_set(key, history[-2 * HISTORY_TURNS:], HISTORY_TTL)
+
+
+async def chat_ai(message: Message, parts, user_text, use_tools=True):
+    """Oldingi suhbatni hisobga olib javob beradi. Xotirada rasm, ovoz yoki fayl o'rniga user_text saqlanadi."""
     contents = [
         types.Content(role=h["role"], parts=[types.Part.from_text(text=h["text"])])
-        for h in history
+        for h in kv_get(history_key(message), [])
     ]
     contents.append(types.Content(role="user", parts=parts))
     now = datetime.now(UZ_TZ)
     is_admin = message.from_user.id == ADMIN_ID
-    response = await generate_response(contents, chat_prompt(is_admin, now), [REMINDER_TOOL] if is_admin else None)
-    calls = [c for c in (response.function_calls or []) if c.name == "set_reminder"] if is_admin else []
+    use_tools = use_tools and is_admin
+    response = await generate_response(contents, chat_prompt(is_admin, now, use_tools), [ACTIONS_TOOL] if use_tools else None)
+    calls = (response.function_calls or []) if use_tools else []
     if calls:
-        results = [run_reminder_call(c.args or {}, now) for c in calls]
+        results = []
+        for call in calls:
+            try:
+                results.append(await run_action(call.name, call.args or {}, now))
+            except Exception as e:
+                # Bitta amal xato bersa ham, oldin bajarilganlari foydalanuvchiga aytiladi
+                results.append((f"Xatolik yuz berdi: {e}",) * 2)
         await answer_long(message, "\n\n".join(r[0] for r in results))
         text = "\n".join(r[1] for r in results)
     else:
         text = response.text
-        if text and REMINDER_MARK in text:
+        if text and ACTION_MARK_RE.search(text):
             # Model funksiyani chaqirmay, bajarilgandek yozgan: yolg'on tasdiq bermaymiz
-            text = "Eslatma saqlanmadi, bro. Qaytadan yozib yubor yoki /eslatma 18:30 matn ko'rinishida qo'y."
+            text = "Bu amal saqlanmadi, bro. Qaytadan yozib yubor yoki /yordam dagi buyruqdan foydalan."
         await answer_long(message, text)
-    if text and text.strip():
-        history += [
-            {"role": "user", "text": user_text[:HISTORY_MAX_CHARS]},
-            {"role": "model", "text": text[:HISTORY_MAX_CHARS]}
-        ]
-        kv_set(key, history[-2 * HISTORY_TURNS:], HISTORY_TTL)
+    remember_turn(message, user_text, text)
+
+
+@dp.errors(ExceptionTypeFilter(KVError))
+async def on_kv_error(event: ErrorEvent):
+    if event.update.message:
+        await event.update.message.answer(str(event.exception))
+    elif event.update.callback_query:
+        await event.update.callback_query.answer(str(event.exception)[:200], show_alert=True)
+    return True
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
-    await message.answer("Tizim Vercel serverida Gemini bilan 24/7 ishga tushdi, bro!\n\n" + HELP_TEXT)
+    await message.answer("Tizim Vercel serverida Gemini bilan 24/7 ishga tushdi, bro!\n\n" + help_text(message.from_user.id == ADMIN_ID))
 
 
 @dp.message(Command("yordam"))
 async def cmd_help(message: Message):
-    await message.answer(HELP_TEXT)
+    await message.answer(help_text(message.from_user.id == ADMIN_ID))
 
 
 @dp.message(Command("tozala"))
@@ -360,7 +838,7 @@ async def cmd_add_schedule(message: Message, command: CommandObject):
         await message.answer("Kun nomini to'g'ri yoz, bro: Dushanba, Seshanba, Chorshanba, Payshanba, Juma, Shanba, Yakshanba")
         return
 
-    schedule = kv_get("jarvis_schedule", {})
+    schedule = kv_load("jarvis_schedule", {})
     schedule[day_key] = lessons_raw
     ok = kv_set("jarvis_schedule", schedule)
     if ok:
@@ -402,7 +880,8 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
         await message.answer(
             "Bro, eslatma vaqti va matnini yoz:\n"
             "• Bugun uchun: /eslatma 18:30 Speaking Club tayyorgarlik\n"
-            "• Boshqa sana uchun: /eslatma 19.12 13:00 Startup Demo Day"
+            "• Boshqa sana uchun: /eslatma 19.12 13:00 Startup Demo Day\n"
+            "• Takrorlash: /eslatma har dushanba 09:00 Dars"
         )
         return
 
@@ -410,48 +889,334 @@ async def cmd_add_reminder(message: Message, command: CommandObject):
 
 
 async def save_reminder(message: Message, raw: str):
+    now = datetime.now(UZ_TZ)
+    repeat = ""
+    m = REPEAT_RE.match(raw.strip())
     try:
-        target_dt, text = parse_reminder(raw, datetime.now(UZ_TZ))
+        if m:
+            word = " ".join(m.group(1).lower().split())
+            target_dt, text = parse_reminder(m.group(2), now)
+            if word in ("kun", "kuni"):
+                repeat = "daily"
+            elif word == "ish kuni":
+                repeat = "weekdays"
+                while target_dt.weekday() > 4:
+                    target_dt += timedelta(days=1)
+            else:
+                repeat = "weekly"
+                while DAYS_UZ[target_dt.weekday()].lower() != word:
+                    target_dt += timedelta(days=1)
+        else:
+            target_dt, text = parse_reminder(raw, now)
     except ValueError:
         await message.answer(
             "Vaqtni to'g'ri formatda yoz, bro:\n"
-            "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 19.12 13:00 Demo Day"
+            "Misol: /eslatma 18:30 Speaking Club yoki /eslatma 19.12 13:00 Demo Day\n"
+            "Takrorlash: /eslatma har dushanba 09:00 Dars"
         )
         return
-
-    await message.answer(store_reminder(target_dt, text)[1])
+    if target_dt <= now:
+        await message.answer(f"Bu vaqt o'tib ketgan, bro: {fmt_dt(target_dt)}")
+        return
+    await message.answer("⏰ Eslatma o'rnatildi, bro:\n" + describe_reminder(store_reminder(target_dt, text, repeat)))
 
 
 @dp.message(Command("eslatmalar"))
 async def cmd_list_reminders(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
-    reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
+    reminders = load_reminders()
     if not reminders:
         await message.answer("Hozircha faol eslatmalar yo'q, bro.")
         return
-
     lines = ["⏰ FAOL ESLATMALAR VA TADBIRLAR:\n"]
     for i, r in enumerate(reminders, 1):
-        lines.append(f"{i}. [{r['time']}] — {r['text']}")
-    await message.answer("\n".join(lines))
+        repeat = f" 🔁 {REPEATS[r['repeat']]}" if r.get("repeat") else ""
+        lines.append(f"{i}. [{r['time']}]{repeat} — {r['text']}")
+    lines.append("\nO'chirish: /eslatma_ochir 1")
+    await answer_long(message, "\n".join(lines))
 
 
 @dp.message(Command("eslatma_ochir"))
 async def cmd_delete_reminder(message: Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID:
         return
-    reminders = [r for r in kv_get("jarvis_reminders", []) if not r.get("sent")]
-    if not command.args or not command.args.isdigit():
-        await message.answer("O'chirish uchun raqamni yoz, bro: /eslatma_ochir 1")
+    reminders = load_reminders()
+    r = by_number(reminders, command.args)
+    if not r:
+        await message.answer("Bunday raqamli eslatma topilmadi, bro. /eslatmalar dagi raqamni yoz: /eslatma_ochir 1")
         return
-    idx = int(command.args) - 1
-    if idx < 0 or idx >= len(reminders):
-        await message.answer("Bunday raqamli eslatma topilmadi, bro.")
+    reminders.remove(r)
+    kv_save("jarvis_reminders", reminders)
+    await message.answer(f"🗑 O'chirildi, bro: {r['text']}")
+
+
+@dp.callback_query(F.data.startswith("rem:"))
+async def on_reminder_button(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
         return
-    removed = reminders.pop(idx)
-    kv_set("jarvis_reminders", reminders)
-    await message.answer(f"🗑 O'chirildi, bro: {removed['text']}")
+    action = callback.data.split(":")[1]
+    fired_key = f"jarvis_fired_{callback.message.message_id}"
+    fired = kv_load(fired_key, None)
+    if not fired:
+        await callback.answer("Bu eslatma tugmasi allaqachon ishlatilgan yoki eskirgan, bro.", show_alert=True)
+        return
+    now = datetime.now(UZ_TZ)
+    if action == "done":
+        note = "✅ Bajarildi"
+    else:
+        if action == "snooze":
+            target = now + timedelta(minutes=10)
+        else:
+            old = parse_dt(fired["time"])
+            target = (now + timedelta(days=1)).replace(hour=old.hour, minute=old.minute, second=0, microsecond=0)
+        store_reminder(target, fired["text"])
+        note = f"⏰ Keyingi eslatma: {fmt_dt(target)}"
+    kv_set(fired_key, None, 60)
+    await callback.message.edit_text(f"{callback.message.text}\n\n{note}")
+    await callback.answer("Bo'ldi, bro!")
+
+
+@dp.message(Command("vazifa"))
+async def cmd_add_task(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer("Bro, vazifani yoz. Misol: /vazifa Taqdimotni tayyorlash")
+        return
+    add_task(command.args.strip()[:500])
+    await message.answer(f"📋 Vazifa qo'shildi, bro: {command.args.strip()[:500]}\nRo'yxat: /vazifalar")
+
+
+@dp.message(Command("vazifalar"))
+async def cmd_list_tasks(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    text, keyboard = tasks_view(load_tasks())
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("vazifa_ochir"))
+async def cmd_delete_task(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    task = by_number(open_tasks(load_tasks()), command.args)
+    if not task:
+        await message.answer("Bunday raqamli vazifa topilmadi, bro. /vazifalar dagi raqamni yoz: /vazifa_ochir 1")
+        return
+    finish_task(task["id"], remove=True)
+    await message.answer(f"🗑 O'chirildi, bro: {task['text']}")
+
+
+@dp.callback_query(F.data.startswith("task:"))
+async def on_task_button(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    task = finish_task(callback.data.split(":")[1])
+    text, keyboard = tasks_view(load_tasks())
+    if text != callback.message.text:
+        await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer("✅ Bajarildi, zo'r!" if task else "Bu vazifa ro'yxatda yo'q, bro.")
+
+
+@dp.message(Command("xarajat"))
+async def cmd_add_expense(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        amount, text = parse_expense(command.args or "")
+    except ValueError:
+        await message.answer("Bro, summa va nimaga ketganini yoz. Misol: /xarajat 35000 tushlik")
+        return
+    total = add_expense(amount, text)
+    await message.answer(f"💸 Yozildi, bro: {text} — {fmt_money(amount)}\nBu oy jami: {fmt_money(total)}")
+
+
+@dp.message(Command("xarajatlar"))
+async def cmd_list_expenses(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    items = kv_load(expense_key(datetime.now(UZ_TZ)), [])
+    if not items:
+        await message.answer("Bu oy xarajat yozilmagan, bro. Misol: /xarajat 35000 tushlik")
+        return
+    last = [f"{x['date'][8:]}.{x['date'][5:7]} {x['text']} — {fmt_money(x['amount'])}" for x in items[-5:]]
+    await answer_long(message, expense_report(items, "BU OY JAMI") + "\n\nOxirgilari:\n" + "\n".join(last)
+                      + "\n\nOxirgisini o'chirish: /xarajat_ochir")
+
+
+@dp.message(Command("xarajat_ochir"))
+async def cmd_delete_expense(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    key = expense_key(datetime.now(UZ_TZ))
+    items = kv_load(key, [])
+    if not items:
+        await message.answer("Bu oy o'chiradigan xarajat yo'q, bro.")
+        return
+    x = items.pop()
+    kv_save(key, items)
+    await message.answer(f"🗑 Oxirgi xarajat o'chirildi: {x['text']} — {fmt_money(x['amount'])}")
+
+
+@dp.message(Command("eslab_qol"))
+async def cmd_add_fact(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer("Bro, nimani eslab qolay? Misol: /eslab_qol Startapim nomi Pokla AI")
+        return
+    await message.answer(f"🧠 Eslab qoldim, bro: {add_fact(command.args.strip())['text']}")
+
+
+@dp.message(Command("xotira"))
+async def cmd_list_facts(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    facts = load_facts()
+    if not facts:
+        await message.answer("Doimiy xotira bo'sh, bro. Qo'shish: /eslab_qol Startapim nomi Pokla AI")
+        return
+    lines = ["🧠 DOIMIY XOTIRA:\n"] + [f"{n}. {f['text']}" for n, f in enumerate(facts, 1)]
+    await answer_long(message, "\n".join(lines) + "\n\nO'chirish: /xotira_ochir 1")
+
+
+@dp.message(Command("xotira_ochir"))
+async def cmd_delete_fact(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    facts = load_facts()
+    fact = by_number(facts, command.args)
+    if not fact:
+        await message.answer("Bunday raqamli ma'lumot topilmadi, bro. /xotira dagi raqamni yoz: /xotira_ochir 1")
+        return
+    facts.remove(fact)
+    kv_save("jarvis_facts", facts)
+    await message.answer(f"🗑 Xotiradan o'chirildi: {fact['text']}")
+
+
+@dp.message(Command("qidir"))
+async def cmd_search(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer("Bro, nimani qidiray? Misol: /qidir bugungi IT yangiliklari")
+        return
+    try:
+        text = await search_web(command.args)
+        await answer_long(message, text)
+        remember_turn(message, f"/qidir {command.args}", text)
+    except Exception as e:
+        await message.answer(f"Xatolik yuz berdi: {e}")
+
+
+@dp.message(Command("obhavo"))
+async def cmd_weather(message: Message):
+    await message.answer(weather_text() or "Ob-havo xizmati hozir javob bermadi, bro.")
+
+
+@dp.message(Command("kurs"))
+async def cmd_rates(message: Message):
+    await message.answer(rates_text() or "Markaziy bank sayti hozir javob bermadi, bro.")
+
+
+@dp.message(Command("bugun"))
+async def cmd_today(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await answer_long(message, day_summary(datetime.now(UZ_TZ)))
+
+
+POST_PLAN_RE = re.compile(r"^(.+?)\s*\|\s*(.+)$", re.DOTALL)
+
+
+@dp.message(Command("post_reja"))
+async def cmd_plan_post(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    m = POST_PLAN_RE.match((command.args or "").strip())
+    try:
+        target, topic = parse_reminder(f"{m.group(1)} {m.group(2)}" if m else "", datetime.now(UZ_TZ))
+        if target <= datetime.now(UZ_TZ):
+            raise ValueError("O'tib ketgan")
+    except ValueError:
+        await message.answer("Bro, vaqt va mavzuni | bilan ajratib yoz (vaqt kelajakda bo'lsin):\n"
+                             "/post_reja 19:00 | MVP nima\n/post_reja 05.01 19:00 | MVP nima")
+        return
+    wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
+    try:
+        post_text = ((await generate_ai(post_prompt(topic))) or "").strip()[:3800]
+        if not post_text:
+            raise RuntimeError("AI bo'sh javob qaytardi")
+        draft_id = new_id()
+        kv_save(f"jarvis_draft_{draft_id}", {"time": target.strftime("%Y-%m-%d %H:%M"), "text": post_text}, 172800)
+        await wait_msg.edit_text(post_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"🗓 {target:%d.%m %H:%M} da joylash", callback_data=f"plan:{draft_id}")],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_post")]
+        ]))
+    except Exception as e:
+        await wait_msg.edit_text(f"Xatolik yuz berdi, bro: {e}")
+
+
+@dp.callback_query(F.data.startswith("plan:"))
+async def on_plan_post(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q!", show_alert=True)
+        return
+    draft_id = callback.data.split(":")[1]
+    draft = kv_load(f"jarvis_draft_{draft_id}", None)
+    posts = load_posts()
+    if not draft or find_item(posts, draft_id):
+        await callback.answer("Bu post allaqachon rejalashtirilgan yoki eskirgan, bro.", show_alert=True)
+        return
+    target = parse_dt(draft["time"])
+    if target <= datetime.now(UZ_TZ):
+        await callback.answer("Bu vaqt o'tib ketdi, bro. /post_reja bilan yangi vaqt yoz.", show_alert=True)
+        return
+    kv_save("jarvis_posts", posts + [{"id": draft_id, **draft}])
+    kv_set(f"jarvis_draft_{draft_id}", None, 60)
+    await callback.message.edit_text(f"{callback.message.text}\n\n🗓 {fmt_dt(target)} da kanalga joylanadi. Ro'yxat: /postlar")
+    await callback.answer("Rejalashtirildi!")
+
+
+@dp.message(Command("postlar"))
+async def cmd_list_posts(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    posts = load_posts()
+    if not posts:
+        await message.answer("Rejalashtirilgan post yo'q, bro. Misol: /post_reja 19:00 | MVP nima")
+        return
+    lines = [f"{n}. [{p['time']}] {p['text'].splitlines()[0][:80]}" for n, p in enumerate(posts, 1)]
+    await answer_long(message, "🗓 REJADAGI POSTLAR:\n\n" + "\n".join(lines) + "\n\nBekor qilish: /post_ochir 1")
+
+
+@dp.message(Command("post_ochir"))
+async def cmd_delete_post(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    posts = load_posts()
+    post = by_number(posts, command.args)
+    if not post:
+        await message.answer("Bunday raqamli post topilmadi, bro. /postlar dagi raqamni yoz: /post_ochir 1")
+        return
+    posts.remove(post)
+    kv_save("jarvis_posts", posts)
+    await message.answer(f"🗑 Post bekor qilindi: {post['text'].splitlines()[0][:80]}")
+
+
+def post_prompt(topic):
+    return (
+        f"Telegram kanali uchun quyidagi mavzuda qisqa, qiziqarli va "
+        f"professional post yozib ber:\nMavzu: {topic}\n\n"
+        f"Talablar:\n"
+        f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
+        f"- Maksimum 1200 belgi bo'lsin, qisqa abzaslar va emoji ishlatilsin\n"
+        f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
+        f"- Ortiqcha kirish so‘zlarisiz faqat tayyor post matnining o‘zini yoz."
+    )
 
 
 @dp.message(Command("post"))
@@ -465,18 +1230,8 @@ async def cmd_post(message: Message, command: CommandObject):
         return
 
     wait_msg = await message.answer("⏳ Post tayyorlanmoqda, bro...")
-    prompt = (
-        f"Telegram kanali uchun quyidagi mavzuda qisqa, qiziqarli va "
-        f"professional post yozib ber:\nMavzu: {command.args}\n\n"
-        f"Talablar:\n"
-        f"- O‘zbek tilida, jozibali sarlavha bilan boshlansin\n"
-        f"- Maksimum 1200 belgi bo'lsin, qisqa abzaslar va emoji ishlatilsin\n"
-        f"- Oxirida 3-4 ta mos heshteg bo‘lsin\n"
-        f"- Ortiqcha kirish so‘zlarisiz faqat tayyor post matnining o‘zini yoz."
-    )
-
     try:
-        post_text = (await generate_ai(prompt)).strip()[:3800]
+        post_text = (await generate_ai(post_prompt(command.args))).strip()[:3800]
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ Kanalga joylash", callback_data="publish_post"),
@@ -518,6 +1273,7 @@ async def cmd_translate(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Ushbu matn o'zbek tilida bo'lsa ingliz tiliga, boshqa tilda bo'lsa o'zbek tiliga tabiiy va aniq tarjima qil:\n\n{command.args}")
         await answer_long(message, text)
+        remember_turn(message, f"/tarjima {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -530,6 +1286,7 @@ async def cmd_summarize(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Ushbu matnning asosiy mag'zini o'zbek tilida 3-5 ta aniq punktda qisqartirib ber:\n\n{command.args}")
         await answer_long(message, text)
+        remember_turn(message, f"/qisqartir {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -542,6 +1299,7 @@ async def cmd_code(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Senior dasturchi sifatida quyidagi vazifa uchun toza, optimallashgan kod yoz va o'zbek tilida qisqacha tushuntir:\n\n{command.args}", SYSTEM_PROMPT)
         await answer_long(message, text)
+        remember_turn(message, f"/kod {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -554,6 +1312,7 @@ async def cmd_idea(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Quyidagi mavzu bo'yicha 5 ta kreativ, amalga oshirish mumkin bo'lgan va zamonaviy g'oya taklif qil (har biriga MVP yechimini ham yoz):\n\n{command.args}", SYSTEM_PROMPT)
         await answer_long(message, text)
+        remember_turn(message, f"/goya {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -566,6 +1325,7 @@ async def cmd_polish(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Ushbu matndagi imlo va uslubiy xatolarni tuzatib, uni yanada ta'sirli va professional ko'rinishga keltir:\n\n{command.args}", SYSTEM_PROMPT)
         await answer_long(message, text)
+        remember_turn(message, f"/tahlil {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -578,6 +1338,7 @@ async def cmd_plan(message: Message, command: CommandObject):
     try:
         text = await generate_ai(f"Quyidagi maqsadga erishish uchun aniq, bosqichma-bosqich harakatlar rejasini tuzib ber:\n\n{command.args}", SYSTEM_PROMPT)
         await answer_long(message, text)
+        remember_turn(message, f"/reja {command.args}", text)
     except Exception as e:
         await message.answer(f"Xatolik yuz berdi: {e}")
 
@@ -602,6 +1363,35 @@ async def handle_photo(message: Message):
     finally:
         if os.path.exists(photo_path):
             os.remove(photo_path)
+
+
+MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
+TEXT_EXTENSIONS = (".txt", ".md", ".csv", ".json", ".py", ".js", ".ts", ".html", ".css", ".xml", ".log", ".sql", ".yml", ".yaml")
+
+
+@dp.message(F.document, flags={"ai": True})
+async def handle_document(message: Message):
+    doc = message.document
+    name = doc.file_name or "fayl"
+    is_pdf = doc.mime_type == "application/pdf" or name.lower().endswith(".pdf")
+    if not is_pdf and not name.lower().endswith(TEXT_EXTENSIONS) and not (doc.mime_type or "").startswith("text/"):
+        await message.answer("Bu turdagi faylni o'qiy olmayman, bro. PDF yoki matnli fayl yubor (Word bo'lsa, PDF qilib saqla).")
+        return
+    if (doc.file_size or 0) > MAX_DOCUMENT_BYTES:
+        await message.answer("Fayl juda katta, bro. 15 MB gacha bo'lsin.")
+        return
+    try:
+        file = await bot.get_file(doc.file_id)
+        data = (await bot.download_file(file.file_path)).read()
+        if is_pdf:
+            part = types.Part.from_bytes(data=data, mime_type="application/pdf")
+        else:
+            part = types.Part.from_text(text=f"Fayl: {name}\n\n" + data.decode("utf-8", errors="replace")[:200000])
+        prompt = message.caption or "Ushbu faylning asosiy mazmunini o'zbek tilida qisqa va aniq tushuntirib ber."
+        # Fayl ichidagi matn botga amal bajartira olmasligi uchun amallar o'chiq
+        await chat_ai(message, [part, types.Part.from_text(text=prompt)], f"[Fayl yuborildi: {name}] {prompt}", use_tools=False)
+    except Exception as e:
+        await message.answer(f"Faylni o'qishda xatolik: {e}")
 
 
 @dp.message(F.voice, flags={"ai": True})
@@ -647,48 +1437,135 @@ async def check_cron(request: Request, key: str = ""):
             raise HTTPException(status_code=403)
 
     now_uz = datetime.now(UZ_TZ)
-    today_str = now_uz.strftime("%Y-%m-%d")
     sent_count = 0
-
-    if now_uz.hour == 7:
-        last_sched_date = kv_get("jarvis_last_sched_date", "")
-        if last_sched_date != today_str:
-            schedule = kv_get("jarvis_schedule", {})
-            day_name = DAYS_UZ[now_uz.weekday()]
-            if day_name in schedule:
-                await bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=f"🌅 Xayrli tong, bro!\n📅 Bugungi ({day_name}) dars jadvalingiz:\n\n{schedule[day_name]}"
-                )
-                kv_set("jarvis_last_sched_date", today_str)
-                sent_count += 1
-
-    reminders = kv_get("jarvis_reminders", [])
-    updated = False
-    active_reminders = []
-    for r in reminders:
-        if r.get("sent"):
-            continue
-        target_dt = datetime.strptime(r["time"], "%Y-%m-%d %H:%M").replace(tzinfo=UZ_TZ)
-        if now_uz >= target_dt:
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=f"🔔 ESLATMA, BRO!\n\n📌 {r['text']}\n🕒 Belgilangan vaqt: {r['time']}"
-            )
-            updated = True
-            sent_count += 1
-        else:
-            active_reminders.append(r)
-
-    if updated:
-        kv_set("jarvis_reminders", active_reminders)
+    errors = 0
+    for job in (send_due_reminders, publish_due_posts, send_daily_messages):
+        try:
+            sent_count += await job(now_uz)
+        except Exception as e:
+            # Bitta ish xato bersa ham qolganlari bajariladi
+            errors += 1
+            print(f"cron {job.__name__}: {type(e).__name__}: {e}")
 
     return {
-        "ok": True,
+        "ok": errors == 0,
         "kv_connected": bool(KV_URL and KV_TOKEN),
         "checked_at": now_uz.strftime("%Y-%m-%d %H:%M"),
         "sent": sent_count
     }
+
+
+async def send_due_reminders(now):
+    sent = 0
+    for r in load_reminders():
+        target = parse_dt(r["time"])
+        due = now >= target
+        early = passed_before(r.get("before", []), target, now)
+        if not due and not set(early) - set(r.get("before_sent", [])):
+            continue
+        try:
+            if due:
+                msg = await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=f"🔔 ESLATMA, BRO!\n\n📌 {r['text']}\n🕒 Belgilangan vaqt: {r['time']}",
+                    reply_markup=reminder_keyboard()
+                )
+                kv_set(f"jarvis_fired_{msg.message_id}", {"time": r["time"], "text": r["text"]}, FIRED_TTL)
+            else:
+                await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=f"⏳ TEZ ORADA, BRO! {fmt_minutes(min(early))} qoldi\n\n📌 {r['text']}\n🕒 {fmt_dt(target)}"
+                )
+        except Exception as e:
+            print(f"reminder {r['id']}: {type(e).__name__}: {e}")
+            continue
+        sent += 1
+        # Yuborish paytida foydalanuvchi ro'yxatni o'zgartirgan bo'lishi mumkin, shuning uchun qayta o'qiymiz
+        fresh = load_reminders()
+        item = find_item(fresh, r["id"])
+        if not item or item["time"] != r["time"]:
+            continue
+        if not due:
+            item["before_sent"] = early
+        elif item.get("repeat"):
+            nxt = next_time(target, item["repeat"], item.get("day", target.day), now)
+            item["time"] = nxt.strftime("%Y-%m-%d %H:%M")
+            item["before_sent"] = passed_before(item.get("before", []), nxt, now)
+        else:
+            fresh.remove(item)
+        kv_save("jarvis_reminders", fresh)
+    return sent
+
+
+async def publish_due_posts(now):
+    posts = load_posts()
+    due = [p for p in posts if parse_dt(p["time"]) <= now]
+    if not due:
+        return 0
+    # Kanalga ikki marta chiqmasligi uchun avval ro'yxatdan olinadi
+    kv_save("jarvis_posts", [p for p in posts if p not in due])
+    sent = 0
+    for p in due:
+        try:
+            await bot.send_message(chat_id=CHANNEL_ID, text=p["text"])
+            note = f"✅ Rejadagi post kanalga joylandi: {p['text'].splitlines()[0][:80]}"
+            sent += 1
+        except Exception as e:
+            note = f"❌ Rejadagi post joylanmadi: {e}\n\n{p['text']}"
+        for part in split_text(note):
+            await bot.send_message(chat_id=ADMIN_ID, text=part)
+    return sent
+
+
+def day_summary(now):
+    day_name = DAYS_UZ[now.weekday()]
+    today = now.strftime("%Y-%m-%d")
+    blocks = [f"📅 {day_name}, {now:%d.%m.%Y}"]
+    lessons = kv_get("jarvis_schedule", {}).get(day_name)
+    if lessons:
+        blocks.append(f"📚 Darslar:\n{lessons}")
+    reminders = sorted((r for r in kv_get("jarvis_reminders", []) if not r.get("sent") and r["time"].startswith(today)),
+                       key=lambda r: r["time"])
+    if reminders:
+        blocks.append("⏰ Bugungi eslatmalar:\n" + "\n".join(f"• {r['time'][11:]} — {r['text']}" for r in reminders))
+    tasks = open_tasks(kv_get("jarvis_tasks", []))
+    if tasks:
+        blocks.append("📋 Ochiq vazifalar:\n" + "\n".join(f"• {t['text']}" for t in tasks[:10]))
+    blocks += [x for x in (weather_text(), rates_text()) if x]
+    return "\n\n".join(blocks)
+
+
+async def send_daily_messages(now):
+    today = now.strftime("%Y-%m-%d")
+    if now.hour == 7 and kv_load("jarvis_last_sched_date", "") != today:
+        text = "🌅 Xayrli tong, bro!\n\n" + day_summary(now)
+        if now.day == 1:
+            previous = kv_get(expense_key(now - timedelta(days=1)), [])
+            if previous:
+                text += "\n\n" + expense_report(previous, "O'TGAN OY JAMI")
+        for part in split_text(text):
+            await bot.send_message(chat_id=ADMIN_ID, text=part)
+        kv_save("jarvis_last_sched_date", today)
+        return 1
+    if now.hour == 21 and kv_load("jarvis_last_evening_date", "") != today:
+        tasks = load_tasks()
+        finished = [t for t in tasks if t.get("done") == today]
+        remaining = open_tasks(tasks)
+        if finished or remaining:
+            lines = [f"🌙 Kun yakuni, bro!\n\n✅ Bajarildi: {len(finished)}"]
+            lines += [f"• {t['text']}" for t in finished]
+            lines.append(f"\n📋 Qoldi: {len(remaining)}")
+            lines += [f"• {t['text']}" for t in remaining]
+            for part in split_text("\n".join(lines)):
+                await bot.send_message(chat_id=ADMIN_ID, text=part)
+        kv_save("jarvis_last_evening_date", today)
+        # Oldingi kunlarda bajarilgan vazifalar endi kerak emas
+        fresh = load_tasks()
+        kept = [t for t in fresh if not t.get("done") or t["done"] == today]
+        if len(kept) != len(fresh):
+            kv_save("jarvis_tasks", kept)
+        return 1 if finished or remaining else 0
+    return 0
 
 
 @app.post("/")
@@ -709,7 +1586,17 @@ async def setup_webhook():
     info = await bot.get_webhook_info()
     if not info.url:
         raise HTTPException(status_code=409, detail="Webhook o'rnatilmagan")
-    return {"ok": await bot.set_webhook(info.url, secret_token=WEBHOOK_SECRET)}
+    ok = await bot.set_webhook(info.url, secret_token=WEBHOOK_SECRET, allowed_updates=["message", "callback_query"])
+    public = [BotCommand(command=c, description=t) for c, t in PUBLIC_COMMANDS]
+    await bot.set_my_commands(public)
+    try:
+        await bot.set_my_commands(
+            [BotCommand(command=c, description=t) for c, t in ADMIN_COMMANDS] + public,
+            scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+        )
+    except Exception as e:
+        print(f"admin commands: {e}")
+    return {"ok": ok}
 
 
 @app.get("/")
